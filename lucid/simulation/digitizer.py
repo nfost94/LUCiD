@@ -645,7 +645,7 @@ def digit_response_kernels(
     sample them once and hold them as constants (``hits.digit_expectation`` mixes them over the number of PEs in each window).
 
     The time grid runs from ``t_lo_ns`` to ``t_hi_ns`` after the first PE's bin, in bins of ``bin_ns``; a digit outside it is lost. The first PE sits at the centre of its bin, which starts at a multiple of ``bin_ns`` on the
-    absolute time axis, with its phase on the TDC grid uniform over one step. The TDC acts on the absolute grid (truncating, for the *_wcsim presets, as WCSim does), so with ``bin_ns`` a multiple of the TDC step a bin's edges sit on the grid and a
+    absolute time axis, with its phase on the TDC grid uniform over one step. The TDC acts on the absolute grid at positive times, as in the digitiser (truncating, for the *_wcsim presets, as WCSim does), so with ``bin_ns`` a multiple of the TDC step a bin's edges sit on the grid and a
     digit stays in its time's bin but is recorded up to a step early (half a step on average): an effective advance that a PE placed at one phase of the grid misses. The charge grid is the model's charge step (``pe_precision``; 0.1 PE when
     the model has none) up to the largest charge ``n_max`` PEs can reach; any charge above it is put on the last level. ``n_draws`` windows are drawn for each m.
 
@@ -666,6 +666,10 @@ def digit_response_kernels(
     if step <= 0.0:
         step = 0.1
     n_levels = int(np.ceil((n_max + 6.0 * np.sqrt(n_max) + 6.0) / step)) + 1
+    # The times are drawn at a positive offset, a whole number of bins (so of TDC steps), and taken off after the
+    # readout: the TDC then acts on positive times, as in the digitiser. Drawn about 0, an early digit's negative
+    # time was truncated toward zero, later, and up a bin when within a step below an edge.
+    offset = (n_bins + centre) * bin_ns
     time_k = np.zeros((n_max, n_bins))
     charge_time_k = np.zeros((n_max, n_bins))
     charge_pmf = np.zeros((n_max, n_levels))
@@ -674,8 +678,9 @@ def digit_response_kernels(
         while done < n_draws:
             k = min(chunk, n_draws - done)
             pe, t = apply_readout_resolution(
-                np.full(k, float(m)), 0.5 * bin_ns + dither * rng.uniform(-0.5, 0.5, k), model, rng
+                np.full(k, float(m)), offset + 0.5 * bin_ns + dither * rng.uniform(-0.5, 0.5, k), model, rng
             )  # the first PE at its bin's centre, its phase on the TDC grid uniform
+            t = t - offset
             keep = discriminator_efficiency(pe, model)
             q = np.asarray(apply_charge_precision(pe, model), dtype=np.float64)
             time_k[m - 1] += np.histogram(t, bins=edges, weights=keep)[0]
