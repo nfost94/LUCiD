@@ -352,10 +352,25 @@ def compute_sensor_intersections_base(
     return weights, times, sensor_idx, normals, intersects_and_inside, points
 
 
-@partial(jax.jit, static_argnums=(2,))
-def find_closest_sensors(grid_centers, sensor_positions, max_candidates_per_ray):
-    """Find closest sensors to each grid cell center"""
-    squared_distances = jnp.sum(
-        (grid_centers[:, None, :] - sensor_positions[None, :, :]) ** 2, axis=2
-    )
-    return jax.lax.top_k(-squared_distances, max_candidates_per_ray)[1]
+@partial(jax.jit, static_argnums=(2, 3))
+def find_closest_sensors(grid_centers, sensor_positions, max_candidates_per_ray, cells_per_chunk=2048):
+    """Find closest sensors to each grid cell center: the ``max_candidates_per_ray`` nearest by
+    squared distance, nearest first.
+
+    The cells go ``cells_per_chunk`` at a time (``lax.map``), so the distance matrix held is
+    (cells_per_chunk, n_sensors), not (n_cells, n_sensors): 11 GB for HK_WCSIM's 140,000-cell
+    grid against 19,746 PMTs, 0.16 GB per chunk. Each row is computed and ranked as before, so the
+    result does not depend on the chunk size.
+    """
+    n_cells = grid_centers.shape[0]
+    n_chunks = -(-n_cells // cells_per_chunk)
+    padded = jnp.pad(grid_centers, ((0, n_chunks * cells_per_chunk - n_cells), (0, 0)))
+
+    def nearest(centres):
+        squared_distances = jnp.sum(
+            (centres[:, None, :] - sensor_positions[None, :, :]) ** 2, axis=2
+        )
+        return jax.lax.top_k(-squared_distances, max_candidates_per_ray)[1]
+
+    idx = jax.lax.map(nearest, padded.reshape(n_chunks, cells_per_chunk, grid_centers.shape[1]))
+    return idx.reshape(n_chunks * cells_per_chunk, max_candidates_per_ray)[:n_cells]

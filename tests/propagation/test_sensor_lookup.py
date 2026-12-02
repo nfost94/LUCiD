@@ -397,3 +397,17 @@ def test_validator_reports_assignments_missing_from_a_too_small_inverse_map():
     assert f"max_candidates_per_ray={k_small} overflow" in missing[0], missing[0]
     crowd = [m for m in msgs if "exceeds max_candidates_per_ray" in m]
     assert len(crowd) == 1 and f"per cell ({counts.max()})" in crowd[0], msgs
+
+
+def test_closest_sensors_do_not_depend_on_the_chunk_size():
+    """find_closest_sensors goes through the cells in chunks; any chunk size, including one that
+    does not divide the cell count (the last chunk padded), gives the unchunked ranking."""
+    import jax
+
+    rng = np.random.default_rng(0)
+    centres = jnp.asarray(rng.normal(size=(1003, 3)), jnp.float32)
+    sensors = jnp.asarray(rng.normal(size=(257, 3)), jnp.float32)
+    d2 = jnp.sum((centres[:, None, :] - sensors[None, :, :]) ** 2, axis=2)
+    expected = np.asarray(jax.lax.top_k(-d2, 4)[1])
+    for chunk in (1, 7, 1003, 4096):
+        np.testing.assert_array_equal(np.asarray(find_closest_sensors(centres, sensors, 4, chunk)), expected)
