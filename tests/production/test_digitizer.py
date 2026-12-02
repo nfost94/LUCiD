@@ -539,3 +539,48 @@ def test_charge_precision_truncates_after_the_discriminator():
     steps = sd["PE"] / 0.3
     np.testing.assert_allclose(steps, np.round(steps), atol=1e-4)
     assert (sd["PE"] == 0).any()  # sub-step digits survive with Q = 0
+
+
+def _one_pe_digits(n, model, rng, sensor_gain=None):
+    """n single photoelectrons, one per sensor: n digits before the discriminator."""
+    z = np.zeros(n, np.int64)
+    sd, _, _ = digitize_and_decompose(
+        sensor_idx=np.arange(n),
+        charge=np.ones(n),
+        t_true=np.zeros(n),
+        t_reco=np.zeros(n),
+        particle_idx=z,
+        segment_idx=z,
+        emission_process=z,
+        n_sensors=n,
+        model=model,
+        rng=rng,
+        sensor_gain=sensor_gain,
+    )
+    return sd
+
+
+def test_sensor_gain_one_is_no_gain():
+    """sensor_gain of ones gives the same digits, from the same draws, as none."""
+    model = resolve_model_config("hk_wcsim")
+    a = _one_pe_digits(3000, model, _rng())
+    b = _one_pe_digits(3000, model, _rng(), sensor_gain=np.ones(3000))
+    for k in ("sensor_idx", "PE", "T"):
+        np.testing.assert_array_equal(a[k], b[k])
+    with pytest.raises(ValueError, match="sensor_gain"):
+        _one_pe_digits(10, model, _rng(), sensor_gain=np.ones(9))
+
+
+@pytest.mark.parametrize("g", [0.75, 1.3])
+def test_sensor_gain_is_the_scaled_spe(g):
+    """A sensor at gain g fires and records as the SPE with mu, sig and tau times g (fit_mean
+    kept): the digit_charge_moments of that scaled model, the gain table's construction."""
+    from lucid.simulation.digitizer import digit_charge_moments
+
+    n = 60000
+    model = resolve_model_config("hk_wcsim")
+    sd = _one_pe_digits(n, model, _rng(), sensor_gain=np.full(n, g))
+    spe = dict(model["spe"], **{k: g * model["spe"][k] for k in ("mu", "sig", "tau")})
+    p_fire, mean, _ = digit_charge_moments(dict(model, spe=spe), 1, 400_000, np.random.default_rng(5))
+    assert abs(len(sd["PE"]) / n - p_fire[1]) < 4 * np.sqrt(p_fire[1] * (1 - p_fire[1]) / n)
+    assert abs(sd["PE"].sum() / n - mean[1]) < 0.015

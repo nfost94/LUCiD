@@ -550,14 +550,18 @@ def apply_readout_resolution(
     digit_time: np.ndarray,
     model: dict,
     rng: np.random.Generator,
+    gain=None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Apply the model's charge response and charge-dependent time jitter.
 
     ``charge_model="spe"`` (``ski``/``hk``) samples+sums the per-photoelectron
     SPE spectrum; ``"legacy"`` (``basic``) keeps the historical ``sk_like``
-    fractional smear for byte-parity. Time gets the PMT's charge-dependent jitter
-    (:func:`_sample_time_jitter`) on the sampled charge, the pulse the discriminator also
-    sees, on top of the TTS already in ``digit_time``.
+    fractional smear for byte-parity. ``gain`` (per digit, optional) multiplies the
+    sampled charge: for the SPE model exactly the SPE spectrum with ``mu``, ``sig`` and
+    ``tau`` times the gain (Gaussian and exponential are scale families), ``fit_mean``
+    kept, so the gain moves the charge against the discriminator. Time gets the PMT's
+    charge-dependent jitter (:func:`_sample_time_jitter`) on that charge, the pulse the
+    discriminator also sees, on top of the TTS already in ``digit_time``.
     Returns ``(pe_reco float32, t_reco _T_DTYPE=float64)`` — time stays float64 to
     avoid ULP collapse at supernova absolute times; do not narrow it to float32.
     """
@@ -569,6 +573,8 @@ def apply_readout_resolution(
     else:
         sigma = charge_resolution_sigma(pe_true, model.get("charge_res", "sk_like"))
         pe_reco = np.clip(pe_true + rng.normal(size=pe_true.shape) * sigma, 0.0, None)
+    if gain is not None and pe_true.size:
+        pe_reco = pe_reco * np.asarray(gain, dtype=np.float64)
     t = _sample_time_jitter(digit_time, pe_reco, model, rng)
     return pe_reco.astype(np.float32), t.astype(_T_DTYPE)
 
@@ -779,6 +785,7 @@ def digitize_and_decompose(
     readout_pad_ns: float = 100.0,
     apply_resolution: bool = True,
     t_ref=None,
+    sensor_gain=None,
 ):
     """Full host-side hit-making: per-photon deposits -> digits + decomposition.
 
@@ -786,6 +793,10 @@ def digitize_and_decompose(
     optional dark noise (tagged ``emission_process=DARK``, ``particle_idx=-1``,
     ``segment_idx=-1``), applies the model's readout resolution, and aggregates
     the per-deposit charge into the ``digit_idx``-aware decompositions.
+
+    ``sensor_gain`` ``(n_sensors,)``, optional: each sensor's gain, multiplying its digits'
+    sampled charge before the jitter, the discriminator and the charge step
+    (:func:`apply_readout_resolution`); None is gain 1 everywhere, the same draws.
 
     All input arrays are per detected deposit (QE already applied upstream),
     in the detector time frame: the caller adds each interaction's t0 first, so
@@ -856,8 +867,14 @@ def digitize_and_decompose(
 
     res = digitize_event(sensor_idx, t_reco, charge, n_sensors, model)
     if apply_resolution:
+        gain = None
+        if sensor_gain is not None:
+            sensor_gain = np.asarray(sensor_gain, dtype=np.float64)
+            if sensor_gain.shape != (n_sensors,):
+                raise ValueError(f"sensor_gain has shape {sensor_gain.shape}, not ({n_sensors},)")
+            gain = sensor_gain[res.digit_sensor_idx]
         pe_reco, t_reco_digit = apply_readout_resolution(
-            res.digit_pe_true, res.digit_time, model, rng
+            res.digit_pe_true, res.digit_time, model, rng, gain=gain
         )
     else:
         # No readout smearing (mirrors the legacy apply_smearing=False path):
