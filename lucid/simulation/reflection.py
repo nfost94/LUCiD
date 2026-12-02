@@ -337,6 +337,57 @@ class TabulatedScaledReflection(NamedTuple):
     sensor_scale: jnp.ndarray
     pmt_reflectance_s: jnp.ndarray | None = None
     pmt_reflectance_p: jnp.ndarray | None = None
+    # The wall's reflectance against photon energy relative to wall_scale (tabulated_lambertian_wcsim):
+    # a WallShapeTable, or None for a flat wall.
+    wall_shape: "WallShapeTable | None" = None
+
+
+class WallShapeTable(NamedTuple):
+    """A wall reflectance relative to its reference value, against photon energy (ascending eV).
+
+    Interpolated linearly in energy and clamped at the ends, as Geant4 reads a material property.
+    """
+
+    energies_ev: jnp.ndarray
+    shape: jnp.ndarray
+
+
+# h c in eV nm: a photon of wavelength lam (nm) has energy HC_EV_NM / lam (eV).
+HC_EV_NM = 1239.8419843320026
+
+# The shipped wall table: WCSim's blacksheet REFLECTIVITY x BSRFF 2.5 (scripts/make_blacksheet_wcsim.py).
+DEFAULT_WALL_SHAPE_TABLE = (
+    Path(__file__).resolve().parents[2] / "config" / "surfaces" / "blacksheet_wcsim.json"
+)
+
+
+@lru_cache(maxsize=None)
+def _load_wall_shape_cached(path):
+    import json
+
+    data = json.loads(Path(path).read_text())
+    energies = np.asarray(data["energies_ev"], dtype=np.float32)
+    shape = np.asarray(data["shape_by_energy"], dtype=np.float32)
+    if energies.shape != shape.shape or energies.ndim != 1 or not np.all(np.diff(energies) > 0):
+        raise ValueError(f"{path}: energies_ev must be ascending and match shape_by_energy")
+    return energies, shape
+
+
+def load_wall_shape_table(path=None):
+    """The wall reflectance shape of ``path`` (None: :data:`DEFAULT_WALL_SHAPE_TABLE`)."""
+    path = Path(DEFAULT_WALL_SHAPE_TABLE if path is None else path).expanduser().resolve()
+    if not path.is_file():
+        raise FileNotFoundError(path)
+    energies, shape = _load_wall_shape_cached(str(path))
+    return WallShapeTable(jnp.asarray(energies), jnp.asarray(shape))
+
+
+def wall_shape_factor(wall_shape, lam):
+    """The wall reflectance at wavelength ``lam`` (nm) relative to the reference: 1 when
+    ``wall_shape`` is None."""
+    if wall_shape is None:
+        return 1.0
+    return jnp.interp(HC_EV_NM / lam, wall_shape.energies_ev, wall_shape.shape)
 
 
 def _sk4_p_table_weight(direction, normal, polarization):
@@ -628,12 +679,14 @@ def tuned_wall_only_reflection(
 def tabulated_lambertian_reflection(
     direction, normal, hit_sensor, refl_params, lam, key, polarization=None
 ):
-    """Tabulated PMT reflection with a flat Lambertian wall, WCSim's blacksheet.
+    """Tabulated PMT reflection with a Lambertian wall, WCSim's blacksheet.
 
     WCSim's blacksheet (OpWaterBSSurface: groundfrontpainted, EFFICIENCY 0) reflects with a
     probability set by wavelength alone, and in a Lambertian direction about the wall normal
-    whatever the incoming direction (G4LambertianRand). Here that probability is flat:
-    ``wall_scale`` is the wall reflectance itself. The PMT reflects as in the tabulated models:
+    whatever the incoming direction (G4LambertianRand). Under ``tabulated_lambertian`` that
+    probability is flat, ``wall_scale`` the wall reflectance itself; under
+    ``tabulated_lambertian_wcsim`` it is ``wall_scale`` times WCSim's wavelength dependence
+    (``refl_params.wall_shape``, 1 on the plateau below 400 nm), read at ``lam``. The PMT reflects as in the tabulated models:
     ``sensor_scale`` times the table reflectance, specular, with detection applied separately from
     the table's absorptance (``pmt_detection``). Its s/p weighting, when polarisation is tracked, follows the
     tabulated models' SK-IV column convention.
@@ -648,8 +701,9 @@ def tabulated_lambertian_reflection(
         sensor_reflectance = p_table_weight * tabulated_pmt_reflectance(cth_inc, lam, pmt_p) + (
             1.0 - p_table_weight
         ) * tabulated_pmt_reflectance(cth_inc, lam, pmt_s)
+    wall_reflectance = refl_params.wall_scale * wall_shape_factor(refl_params.wall_shape, lam)
     refl_prob = jnp.where(
-        hit_sensor, refl_params.sensor_scale * sensor_reflectance, refl_params.wall_scale
+        hit_sensor, refl_params.sensor_scale * sensor_reflectance, wall_reflectance
     )
 
     specular_dir = compute_reflection_direction(direction, normal_refl)
@@ -717,6 +771,12 @@ def _build_tabulated_scaled_params(detector_params):
     )
 
 
+def _build_tabulated_lambertian_wcsim_params(detector_params):
+    return _build_tabulated_scaled_params(detector_params)._replace(
+        wall_shape=load_wall_shape_table()
+    )
+
+
 REFLECTION_MODELS = {
     "scalar": (scalar_reflection, _build_scalar_params),
     "scalar_mix": (scalar_mix_reflection, _build_scalar_mix_params),
@@ -726,6 +786,12 @@ REFLECTION_MODELS = {
     "tabulated_pmt_only": (tabulated_pmt_only_reflection, _build_tabulated_tuned_params),
     "tuned_wall_only": (tuned_wall_only_reflection, _build_tabulated_tuned_params),
     "tabulated_lambertian": (tabulated_lambertian_reflection, _build_tabulated_scaled_params),
+    # tabulated_lambertian with WCSim's blacksheet reflectance against wavelength
+    # (DEFAULT_WALL_SHAPE_TABLE); with reflection_wavelength='photon' each photon reads its own.
+    "tabulated_lambertian_wcsim": (
+        tabulated_lambertian_reflection,
+        _build_tabulated_lambertian_wcsim_params,
+    ),
 }
 
 # Reflection models whose physics depends on the medium's refractive index.
@@ -741,6 +807,7 @@ INDEPENDENT_SENSOR_DETECTION_MODELS = frozenset(
         "tabulated_pmt_only",
         "tuned_wall_only",
         "tabulated_lambertian",
+        "tabulated_lambertian_wcsim",
     }
 )
 

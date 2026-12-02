@@ -10,10 +10,11 @@ enters the trace as constants, exactly as the enclosing-scope closures it replac
 
 from dataclasses import dataclass
 from functools import partial
-from typing import TYPE_CHECKING, Callable, Optional
+from typing import TYPE_CHECKING, Callable, Optional, Union
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 from lucid.detector_params import DetectorParams, load_physics_config
 from lucid.simulation.hits import bind_hits
@@ -46,6 +47,10 @@ from lucid.wavelength.spectrum import (
 
 if TYPE_CHECKING:
     from lucid.geometry.detector_geometry import DetectorGeometry
+
+#: ``reflection_wavelength`` value that evaluates the reflection model at each photon's own
+#: wavelength (wavelength mode) instead of one fixed wavelength.
+PHOTON_WAVELENGTH = "photon"
 
 # ===================================================================
 # Event simulator factory
@@ -106,7 +111,9 @@ class _Transport:
     hits_fn: Callable  # an entry of hits.HITS, bound by bind_hits
     reflection_fn: Callable
     build_refl_params: Callable
-    reflection_wavelength: float
+    # The wavelength (nm) the reflection model is evaluated at, or PHOTON_WAVELENGTH: each
+    # photon's own (wavelength mode).
+    reflection_wavelength: Union[float, str]
     bounds_check: Callable  # the detector's inside test
     speed_of_light: float  # m/ns in the medium
     num_sensors: int
@@ -324,14 +331,36 @@ def _check_peak_qe(
 
     A deposited photon converts at QE / (1 - R0) (see :func:`_common_propagation`), a probability
     only while QE <= 1 - R0: QE counts photons arriving at the PMT, so it cannot exceed the
-    fraction that is not reflected. Checkable at setup when the parameters are baked in.
+    fraction that is not reflected. Checkable at setup when the parameters are baked in. With
+    ``reflection_wavelength=PHOTON_WAVELENGTH`` R0 follows the photon, so the check is made at
+    every wavelength of the QE window (QE(λ) <= 1 - R0(λ)).
     """
-    r0 = float(
-        sensor_normal_reflectance(
-            reflection_fn, build_refl_params(default_dp), jnp.asarray(reflection_wavelength)
+    refl_params = build_refl_params(default_dp)
+    scale = float(default_dp.response.qe) * float(jnp.max(default_dp.per_pmt.qe_corrections))
+    if reflection_wavelength == PHOTON_WAVELENGTH:
+        lams = np.linspace(optics.wl_lo, optics.wl_hi, 201)
+        r0 = np.asarray(
+            jax.vmap(lambda lam: sensor_normal_reflectance(reflection_fn, refl_params, lam))(
+                jnp.asarray(lams)
+            )
         )
-    )
-    qe_peak = float(default_dp.response.qe) * float(jnp.max(default_dp.per_pmt.qe_corrections))
+        if optics.qe_fn is None:
+            qe = np.full(lams.shape, scale)
+        else:
+            qe = scale * float(jnp.max(default_dp.response.qe_dev)) * np.asarray(
+                optics.qe_fn(jnp.asarray(lams))
+            ) / optics.qe_ref
+        worst = int(np.argmax(qe - (1.0 - r0)))
+        if not qe[worst] <= 1.0 - r0[worst]:
+            raise ValueError(
+                f"QE {qe[worst]:.4f} at {lams[worst]:.1f} nm exceeds 1 - R0 = "
+                f"{1.0 - r0[worst]:.4f}, R0 being the {reflection_model!r} sensor reflectance at "
+                "normal incidence at that wavelength: QE counts photons arriving at the PMT, so "
+                "it cannot exceed the fraction not reflected."
+            )
+        return
+    r0 = float(sensor_normal_reflectance(reflection_fn, refl_params, jnp.asarray(reflection_wavelength)))
+    qe_peak = scale
     if optics.wavelength_mode and optics.qe_fn is not None:
         qe_peak *= optics.qe_fn.peak / optics.qe_ref * float(jnp.max(default_dp.response.qe_dev))
     if not qe_peak <= 1.0 - r0:
@@ -348,9 +377,10 @@ def _get_optical_arrays(optics, n, detector_params, key, wavelengths=None):
     When wavelength_mode=True: uses medium coefficients at given wavelengths.
     When wavelength_mode=False: broadcasts DetectorParams scalars.
 
-    Returns (scatter_lengths, mie_lengths, absorption_lengths, qe_weights, speeds, key).
-    qe_weights is (n,) relative to the QE at λ_ref (see _Optics.qe_ref), or None; speeds is (n,)
-    m/ns (see _Optics.fixed_speed).
+    Returns (scatter_lengths, mie_lengths, absorption_lengths, qe_weights, speeds, wavelengths,
+    key). qe_weights is (n,) relative to the QE at λ_ref (see _Optics.qe_ref), or None; speeds is
+    (n,) m/ns (see _Optics.fixed_speed); wavelengths is the (n,) per-photon λ (nm) the arrays were
+    evaluated at, None in scalar mode.
     """
     if optics.wavelength_mode and optics.medium_wl is None:
         raise RuntimeError(
@@ -362,7 +392,7 @@ def _get_optical_arrays(optics, n, detector_params, key, wavelengths=None):
         # DetectorParams scalars (wavelengths=None path).
         oa = evaluate_optical_model(detector_params, None, optics.medium_wl, n)
         speed = optics.speed_of_light if optics.fixed_speed is None else optics.fixed_speed
-        return (oa.scatter_len, oa.mie_len, oa.abs_len, oa.qe, jnp.full(n, speed), key)
+        return (oa.scatter_len, oa.mie_len, oa.abs_len, oa.qe, jnp.full(n, speed), None, key)
 
     # --- λ sampling (a SOURCE concern; the optical model only evaluates) ---
     # Normalize wavelength input to per-photon array:
@@ -403,7 +433,7 @@ def _get_optical_arrays(optics, n, detector_params, key, wavelengths=None):
     if qe_weights is not None:
         qe_weights = qe_weights / optics.qe_ref
     speeds = oa.propagation_speed if optics.fixed_speed is None else jnp.full(n, optics.fixed_speed)
-    return oa.scatter_len, oa.mie_len, oa.abs_len, qe_weights, speeds, key
+    return oa.scatter_len, oa.mie_len, oa.abs_len, qe_weights, speeds, wavelengths, key
 
 
 def _qe_per_photon(qe_weights, detector_params, n):
@@ -442,6 +472,7 @@ def _common_propagation(
     detector_params,
     key,
     segment_idx=None,
+    wavelengths=None,
 ):
     """Core photon propagation loop; ``t`` is its :class:`_Transport`.
 
@@ -461,16 +492,29 @@ def _common_propagation(
         included, shape (n_rays,).
     propagation_speeds : jnp.ndarray
         Per-photon speed in m/ns (the group velocity, or a fixed speed), shape (n_rays,).
+    wavelengths : jnp.ndarray or None
+        Per-photon wavelength (nm), shape (n_rays,); None in scalar mode. Read only with
+        ``reflection_wavelength=PHOTON_WAVELENGTH``, where the reflection model is evaluated at it.
     """
 
     # Packed reflection params for the pluggable reflection model (default scalar_mix →
     # ScalarMixReflection(rates + fspec)). build_refl_params is chosen at setup.
     refl_params = t.build_refl_params(detector_params)
     # Wavelength fed to the reflection model. Scalar reflection ignores it; the angular
-    # (Fresnel) model uses it for the cathode/glass dispersion. A scalar reflection
-    # wavelength is exact for monochromatic-laser calibration (the validated case); a
-    # per-photon λ array can be threaded here later for broadband sources.
-    refl_lam = jnp.asarray(t.reflection_wavelength)
+    # (Fresnel) and tabulated models read it for the cathode/glass dispersion. One fixed
+    # wavelength is exact for monochromatic-laser calibration (the validated case);
+    # PHOTON_WAVELENGTH evaluates the model at each photon's own λ (broadband light), and then
+    # refl_lam is per photon (lam_axis 0 in the vmaps below).
+    if t.reflection_wavelength == PHOTON_WAVELENGTH:
+        if wavelengths is None:
+            raise ValueError(
+                "reflection_wavelength='photon' needs per-photon wavelengths (wavelength mode)"
+            )
+        refl_lam = jnp.asarray(wavelengths)
+        lam_axis = 0
+    else:
+        refl_lam = jnp.asarray(t.reflection_wavelength)
+        lam_axis = None
     # QE is per photon arriving at a PMT, its reflection included, as quoted at normal
     # incidence. The photon step reflects first and deposits the rest, so a deposited
     # photon converts at QE / (1 - R0), R0 the model's sensor reflectance at normal
@@ -478,9 +522,13 @@ def _common_propagation(
     # The tabulated PMT models define detection independently of reflection (A(theta) per
     # candidate PMT), so their QE needs no such conversion.
     if not t.is_volume and not t.independent_detection:
-        qe_per_photon = qe_per_photon / (
-            1.0 - sensor_normal_reflectance(t.reflection_fn, refl_params, refl_lam)
-        )
+        if lam_axis is None:
+            r0 = sensor_normal_reflectance(t.reflection_fn, refl_params, refl_lam)
+        else:
+            r0 = jax.vmap(lambda lam: sensor_normal_reflectance(t.reflection_fn, refl_params, lam))(
+                refl_lam
+            )
+        qe_per_photon = qe_per_photon / (1.0 - r0)
     qe_corrections = detector_params.per_pmt.qe_corrections
     g = detector_params.scattering.g
 
@@ -613,14 +661,14 @@ def _common_propagation(
             # deposit converts at D / (1 - R): detected with probability D, lost in the PMT with
             # 1 - R - D. R is the one the photon step evaluates, at the same direction and normal.
             sensor_reflectance = jax.vmap(
-                lambda d, n, h, k: t.reflection_fn(d, n, h, refl_params, refl_lam, k)[0]
-            )(state.directions, normals, hit_sensor, rng_keys)
+                lambda d, n, h, k, lam: t.reflection_fn(d, n, h, refl_params, lam, k)[0],
+                in_axes=(0, 0, 0, 0, lam_axis),
+            )(state.directions, normals, hit_sensor, rng_keys, refl_lam)
             pmt_factor = pmt_factor / jnp.maximum(1.0 - sensor_reflectance, 1e-3)[None, :]
 
         # vmap: 14 args — per-photon scatter/absorption, scalar g, packed refl_params
-        # pytree (broadcast, in_axes None), per-photon hit_sensor + rng, scalar lam
-        # (a wavelength placeholder for scalar reflection; per-photon λ is threaded when
-        # a wavelength-dependent reflection model is used). Step returns a 7-tuple; the
+        # pytree (broadcast, in_axes None), per-photon hit_sensor + rng, lam (one wavelength,
+        # in_axes None, or each photon's own with PHOTON_WAVELENGTH, in_axes 0). Step returns a 7-tuple; the
         # 7th is the per-photon DiCE score increment (lf+la+lr for the differentiable
         # step, 0.0 for the sampling step). PRE-step log_p drives the implicit deposit.
         (
@@ -633,7 +681,7 @@ def _common_propagation(
             logp_increments,
             step_indirect,
         ) = jax.vmap(
-            t.photon_update_fn, in_axes=(0, 0, 0, 0, 0, 0, 0, None, None, 0, 0, None, 0, 0)
+            t.photon_update_fn, in_axes=(0, 0, 0, 0, 0, 0, 0, None, None, 0, 0, lam_axis, 0, 0)
         )(
             state.positions,
             state.directions,
@@ -767,7 +815,7 @@ def _simulation_with_data_impl(f, detector_params, key, photon_data):
 
     # Per-photon optical properties — use PhotonSim wavelengths if available
     data_wavelengths = photon_data.get("wavelengths", None)
-    scatter_lengths, mie_scatter_lengths, absorption_lengths, qe_weights, speeds, key = (
+    scatter_lengths, mie_scatter_lengths, absorption_lengths, qe_weights, speeds, wavelengths, key = (
         _get_optical_arrays(f.optics, n_rays, detector_params, key, wavelengths=data_wavelengths)
     )
     qe_per_photon = _qe_per_photon(qe_weights, detector_params, n_rays)
@@ -794,6 +842,7 @@ def _simulation_with_data_impl(f, detector_params, key, photon_data):
         detector_params,
         key,
         segment_idx=segment_idx,
+        wavelengths=wavelengths,
     )
 
 
@@ -870,7 +919,7 @@ def _simulation_without_data_impl(
         photon_times = particle_params.t0 + jnp.concatenate(parts_times)
         wavelengths = jnp.concatenate(parts_wls)
 
-        scatter_lengths, mie_scatter_lengths, absorption_lengths, qe_weights, speeds, key = (
+        scatter_lengths, mie_scatter_lengths, absorption_lengths, qe_weights, speeds, wavelengths, key = (
             _get_optical_arrays(optics, n_total, detector_params, opt_key, wavelengths=wavelengths)
         )
         qe_per_photon = _qe_per_photon(qe_weights, detector_params, n_total)
@@ -887,6 +936,7 @@ def _simulation_without_data_impl(
             n_total,
             detector_params,
             key,
+            wavelengths=wavelengths,
         )
 
     # ---- Cherenkov-only path (byte-identical to pre-scint forward) ----
@@ -904,7 +954,7 @@ def _simulation_without_data_impl(
     t0 = jax.lax.stop_gradient(_pt0(distances_to_vertex))
 
     # Per-photon optical properties (Cherenkov spectrum when wavelength_mode)
-    scatter_lengths, mie_scatter_lengths, absorption_lengths, qe_weights, speeds, key = (
+    scatter_lengths, mie_scatter_lengths, absorption_lengths, qe_weights, speeds, wavelengths, key = (
         _get_optical_arrays(optics, n_photons, detector_params, opt_key)
     )
     qe_per_photon = _qe_per_photon(qe_weights, detector_params, n_photons)
@@ -922,6 +972,7 @@ def _simulation_without_data_impl(
         n_photons,
         detector_params,
         key,
+        wavelengths=wavelengths,
     )
 
 
@@ -938,7 +989,7 @@ def _simulation_sensor_calibration_impl(f, source, detector_params, key):
     # Source wavelength can be None (→ Cherenkov), scalar, or (Nphot,) array;
     # _get_optical_arrays normalizes the shape.
     wavelengths = getattr(source, "wavelength", None)
-    scatter_lengths, mie_scatter_lengths, absorption_lengths, qe_weights, speeds, key = (
+    scatter_lengths, mie_scatter_lengths, absorption_lengths, qe_weights, speeds, wavelengths, key = (
         _get_optical_arrays(f.optics, n_photons, detector_params, opt_key, wavelengths=wavelengths)
     )
     qe_per_photon = _qe_per_photon(qe_weights, detector_params, n_photons)
@@ -956,6 +1007,7 @@ def _simulation_sensor_calibration_impl(f, source, detector_params, key):
         n_photons,
         detector_params,
         key,
+        wavelengths=wavelengths,
     )
 
 
@@ -1164,10 +1216,12 @@ def setup_event_simulator(
         reads the ``DetectorParams.reflection`` fields ``wall_R0/wall_p/
         wall_fspec`` and ``cathode_nr/cathode_nk/sensor_fspec``; params baked from a
         physics config state the first four in its ``"angular_reflection"`` block.
-    reflection_wavelength : float
+    reflection_wavelength : float or 'photon'
         Wavelength (nm) fed to the reflection model's dispersion (cathode/glass
-        Fresnel). Exact for monochromatic-laser calibration; ignored by the
-        scalar model. Default 400 nm.
+        Fresnel, the tabulated PMT tables). Exact for monochromatic-laser calibration; ignored by
+        the scalar model. Default 400 nm. ``'photon'`` (``PHOTON_WAVELENGTH``) evaluates the model
+        at each photon's own wavelength, for broadband light (Cherenkov, PhotonSim photons); it
+        needs ``wavelength_mode=True`` and a surface detector.
     cherenkov_emission_band : (float, float) or None
         The band (nm) LUCiD samples Cherenkov λ over in wavelength mode. None (default): in track
         mode the Cherenkov emitter's ``emission_band_nm``, the band its N_photons(E) counts (the
@@ -1260,6 +1314,23 @@ def setup_event_simulator(
 
     is_volume = isinstance(detector, StringTelescope)
     default_dp = _broadcast_qe_corrections(default_dp, det_geom.num_sensors)
+    if isinstance(reflection_wavelength, str):
+        if reflection_wavelength != PHOTON_WAVELENGTH:
+            raise ValueError(
+                f"reflection_wavelength must be a wavelength in nm or {PHOTON_WAVELENGTH!r}; "
+                f"got {reflection_wavelength!r}"
+            )
+        if not wavelength_mode:
+            raise ValueError(
+                f"reflection_wavelength={PHOTON_WAVELENGTH!r} needs wavelength_mode=True: in "
+                "scalar mode the photons carry no wavelength"
+            )
+        if is_volume:
+            raise ValueError(
+                f"reflection_wavelength={PHOTON_WAVELENGTH!r}: string telescopes have no reflection"
+            )
+    else:
+        reflection_wavelength = float(reflection_wavelength)
 
     # ---- Reflection model (pluggable; default 'scalar_mix'; 'scalar' = byte-identical legacy) -----
     # reflection_fn is captured statically in the differentiable step's closure;
