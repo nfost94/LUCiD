@@ -356,6 +356,20 @@ def _flatten_detector_params(params: DetectorParams) -> dict:
     return flat
 
 
+def replace_flat(params: DetectorParams, **flat) -> DetectorParams:
+    """``params`` with the named FLAT leaf fields replaced, e.g. ``sensor_reflection_rate=1.0``.
+
+    Each value is cast to the replaced leaf's dtype; an unknown field name raises.
+    """
+    current = _flatten_detector_params(params)
+    unknown = sorted(set(flat) - set(current))
+    if unknown:
+        raise KeyError(f"not DetectorParams leaf fields: {unknown}")
+    for name, value in flat.items():
+        current[name] = jnp.asarray(value, dtype=jnp.asarray(current[name]).dtype)
+    return _nest_flat_kwargs(current)
+
+
 # ---------------------------------------------------------------------------
 # Physics config loading
 # ---------------------------------------------------------------------------
@@ -369,6 +383,9 @@ _CONFIG_KEYS = (
     "angular_reflection",
     "digitizer",
     "trigger",
+    # the simulator settings a production run builds this detector with (read by
+    # lucid.production.dataprod.run_job.simulator_settings; setup_event_simulator ignores it)
+    "simulator",
 )
 
 # The optical lengths only scalar mode (wavelength_mode=False) reads: wavelength mode takes
@@ -505,7 +522,9 @@ def load_physics_config(filepath: str, num_sensors: int = None, reflection_model
 
     Keys are the DetectorParams leaf names, ``medium_model`` and ``qe_curve`` (paths relative
     to the config), ``scalar_mode``, ``angular_reflection``, production's ``digitizer`` /
-    ``trigger`` blocks and ``_``-prefixed comments; any other key raises. A value is a number,
+    ``trigger`` / ``simulator`` blocks (the last read only by
+    ``lucid.production.dataprod.run_job.simulator_settings``) and ``_``-prefixed comments; any
+    other key raises. A value is a number,
     an inline list or a ``"file.json"`` holding a list.
 
     - ``wall_reflection_rate``, ``sensor_reflection_rate``, ``wall_fspec``, ``sensor_fspec`` and

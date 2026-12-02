@@ -1,5 +1,5 @@
 {
-  "_comment": "HK detector aligned with the WCSim HK production (WCSim v1.12.34, run_macros/particle_iso_e.mac + tuning_parameters.mac), for LUCiD-WCSim validation and HK calibration studies; the WAND production uses HK_WAND_physics_config.json. Water: WCSim's tables x abwff 1.30 / rayff 0.75, no Mie (materials/water_wcsim.json). QE: WCSim's head-on detection per photon arriving at the PMT (pmt/HK_QE_wcsim.json, front glass included; scripts/make_wcsim_pmt_optics.py), with the glass/cathode rgcff 0.32. Blacksheet: 0.045 x bsrff 2.5 = 0.1125 (WCSim's value up to 395 nm; 0.145 / 0.1375 at 440 / 500 nm), diffuse. Specular fractions sit just inside (0, 1), as the calibration fit needs for logit(f).",
+  "_comment": "HK detector aligned with the WCSim HK production (WCSim v1.12.34, run_macros/particle_iso_e.mac + tuning_parameters.mac), for LUCiD-WCSim validation and HK calibration studies; the WAND production uses HK_WAND_physics_config.json. Water: WCSim's tables x abwff 1.30 / rayff 0.75, no Mie (materials/water_wcsim.json). QE: WCSim's head-on detection per photon arriving at the PMT (pmt/HK_QE_wcsim.json, front glass included; scripts/make_wcsim_pmt_optics.py), with the glass/cathode rgcff 0.32. Blacksheet: 0.045 x bsrff 2.5 = 0.1125 (WCSim's value up to 400 nm; 0.145 / 0.1375 at 440 / 500 nm, the whole table in surfaces/blacksheet_wcsim.json, used by the simulator block's tabulated_lambertian_wcsim), diffuse. Specular fractions sit just inside (0, 1), as the calibration fit needs for logit(f).",
   "medium_model": "materials/water_wcsim.json",
   "qe_curve": "pmt/HK_QE_wcsim.json",
   "wall_reflection_rate": 0.1125,
@@ -18,5 +18,19 @@
   "trigger": {
     "_note": "WCSim NDigits as the HK production runs it (HKTrigger defaults): threshold 25 + noise adjustment = 42, window 200 ns, readout -400 / +950 ns.",
     "model": "hk"
+  },
+  "simulator": {
+    "_note": "How a production run (lucid.production.dataprod.run_job.simulator_settings) builds this detector, as the HK calibration fit does (hk-opticalfit config/detector/hk_wcsim.yaml) plus WCSim's blacksheet against wavelength: WCSim's photocathode tabulated (config/pmt/hk50cm_wcsim_optics.txt.gz, the shipped table), its detection A(theta)/A(0) at 400 nm, the Lambertian wall at WCSim's REFLECTIVITY_blacksheet x bsrff, each photon's own wavelength in the reflection. sensor_reflection_rate 1: the tabulated model scales the table's R(theta), which already holds rgcff 0.32 (the 0.32 above is for the scalar models). setup_event_simulator does not read this block.",
+    "reflection_model": "tabulated_lambertian_wcsim",
+    "reflection_wavelength": "photon",
+    "pmt_detection_model": "pmt/hk50cm_wcsim_detection_400nm.npz",
+    "grid": {
+      "n_cap": 200,
+      "n_angular": 300,
+      "n_height": 200
+    },
+    "detector_params": {
+      "sensor_reflection_rate": 1.0
+    }
   }
 }

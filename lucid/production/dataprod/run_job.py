@@ -376,13 +376,55 @@ def _run_photonsim(photonsim_bin: str, macro_path: Path, cwd: Path) -> None:
         raise RuntimeError(f"PhotonSim returned {rc}")
 
 
+#: The entries of a physics config's optional "simulator" block (keys starting "_" are notes).
+SIMULATOR_KEYS = (
+    "reflection_model",  # setup_event_simulator's reflection_model
+    "reflection_wavelength",  # a wavelength in nm, or "photon": each photon's own
+    "pmt_detection_model",  # a table path, relative to the physics config's directory
+    "grid",  # the propagator grid: {"n_cap": ..., "n_angular": ..., "n_height": ...}
+    "detector_params",  # flat DetectorParams fields replacing the physics config's values
+)
+
+
+def simulator_settings(physics_path: str):
+    """``(setup_event_simulator keyword arguments, flat DetectorParams overrides)`` from the
+    physics config's optional ``"simulator"`` block: how a production run builds this detector
+    (HK_WCSIM: WCSim's tabulated PMT, its blacksheet against wavelength, the calibration fit's
+    grid). A physics config without the block gives ``({}, {})``, the setup's defaults.
+    """
+    with open(physics_path) as f:
+        block = json.load(f).get("simulator", {})
+    unknown = sorted(k for k in block if not k.startswith("_") and k not in SIMULATOR_KEYS)
+    if unknown:
+        raise ValueError(
+            f"{physics_path}: unknown 'simulator' entries {unknown}; expected {list(SIMULATOR_KEYS)}"
+        )
+    kwargs = {k: block[k] for k in ("reflection_model", "reflection_wavelength") if k in block}
+    if "pmt_detection_model" in block:
+        kwargs["pmt_detection_model"] = os.path.join(
+            os.path.dirname(os.path.abspath(physics_path)), block["pmt_detection_model"]
+        )
+    kwargs.update(block.get("grid", {}))
+    return kwargs, dict(block.get("detector_params", {}))
+
+
 def _simulator(detector: str):
-    """The given-photons simulator of ``config/<detector>_{geom,physics}_config.json``."""
+    """The given-photons simulator of ``config/<detector>_{geom,physics}_config.json``, built with
+    the physics config's ``"simulator"`` block when it has one (:func:`simulator_settings`)."""
     from lucid.simulation import setup_event_simulator
     from lucid.utils import base_dir_path
 
     detector_config_path = base_dir_path() + f"config/{detector}_geom_config.json"
     physics_path = base_dir_path() + f"config/{detector}_physics_config.json"
+    settings, overrides = simulator_settings(physics_path)
+    detector_params = True  # baked from the physics config
+    if overrides:
+        from lucid.detector_params import load_physics_config, replace_flat
+
+        loaded, _, _ = load_physics_config(
+            physics_path, reflection_model=settings.get("reflection_model", "scalar_mix")
+        )
+        detector_params = replace_flat(loaded, **overrides)
     simulator = setup_event_simulator(
         detector_config_path,
         0,
@@ -391,10 +433,11 @@ def _simulator(detector: str):
         temperature=0.0,
         charge_resolution=None,  # the digitizer applies the charge resolution
         physics_config=physics_path,
-        default_detector_params=True,
+        default_detector_params=detector_params,
         # per-(segment, sensor) deposits: the step/sensor_hits ground truth the hits file is
         # aggregated from
         hits="segment_truth",
+        **settings,
     )
     return simulator
 
