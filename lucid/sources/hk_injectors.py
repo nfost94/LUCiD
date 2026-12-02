@@ -47,6 +47,7 @@ def injector_sources(
     detector="ID",
     intensity=1e6,
     roll_symmetric=False,
+    stratified=False,
 ):
     """measured_profile_source(...) instances at real injector positions, all built from
     the one loaded `sample_id` profile (e.g. 'WarwickDA02' for diffuser,
@@ -55,6 +56,7 @@ def injector_sources(
     idx : injector 'idx' values (from the JSON) to select, e.g. ['0', '28', '32'] --
         None selects every entry of this type/detector.
     roll_symmetric : diffusers only; draw the azimuth uniformly (see measured_profile_source).
+    stratified : the polar draws stratified, for an expectation only (see measured_profile_source).
     """
     entries = load_injectors(injector_type, detector=detector, injectors_path=injectors_path)
     if idx is not None:
@@ -69,6 +71,7 @@ def injector_sources(
             common_profiles_dir=common_profiles_dir,
             intensity=intensity,
             roll_symmetric=roll_symmetric,
+            stratified=stratified,
         )
         for e in entries
     ]

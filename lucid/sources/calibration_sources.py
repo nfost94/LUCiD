@@ -8,7 +8,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax import random
 
-from lucid.sources.load_HKLI_profile import build_fit_cdf, build_profile_cdf
+from lucid.sources.load_HKLI_profile import N_FINE_U, build_profile_cdf
 from lucid.utils import create_local_frame, normalize
 
 
@@ -388,9 +388,19 @@ def _axis_angle_from_x_axis(direction):
     return axis, angle
 
 
-def _sample_u_phi(key, fine_u, marginal_cdf, fine_phi, cond, n_photons):
+def _sample_u_phi(key, fine_u, marginal_cdf, fine_phi, cond, n_photons, stratified=False):
+    """The polar angle (u = cos alpha) by inverting the marginal CDF, the azimuth from its conditional CDF.
+
+    ``stratified`` False: every draw independent, so each ray is an independent photon (what a stochastic, photon-by-
+    photon simulation needs: the number emitted into any range of angles fluctuates as it does for real photons).
+    True: one polar draw in each of the n_photons equal slices of the CDF (the azimuth still independent), as the
+    differentiable profile source draws from its proposal: every ray still has its equal weight and lands where the
+    profile puts light, without the binomial scatter of how many rays fall in each range of angles from one draw to the
+    next. Only for an expectation, where the rays are Monte Carlo samples, not photons. The rays then come out
+    ordered in u."""
     key_u, key_phi = random.split(key)
-    q1 = random.uniform(key_u, (n_photons,))
+    r = random.uniform(key_u, (n_photons,))
+    q1 = jnp.where(stratified, (jnp.arange(n_photons) + r) / n_photons, r)
     q2 = random.uniform(key_phi, (n_photons,))
     u_s = jnp.interp(q1, marginal_cdf, fine_u)
     row_idx = jnp.clip(jnp.searchsorted(fine_u, u_s), 0, fine_u.shape[0] - 1)
@@ -412,8 +422,9 @@ def sample_measured_profile_rays(
     intensity,
     n_photons,
     key,
+    stratified=False,
 ):
-    u_s, phi_s = _sample_u_phi(key, fine_u, marginal_cdf, fine_phi, cond, n_photons)
+    u_s, phi_s = _sample_u_phi(key, fine_u, marginal_cdf, fine_phi, cond, n_photons, stratified)
     polar_s = jnp.arccos(jnp.clip(u_s, -1.0, 1.0))
     phi_rad = jnp.radians(phi_s)
 
@@ -445,7 +456,8 @@ class MeasuredProfileSource(NamedTuple):
     """Calibration source drawn from a real goniometer profile scan -- callable JAX pytree.
 
     Usage: ``source(n_photons, key, n_medium)``; the simulator passes the medium's index.
-    Built via `measured_profile_source` (a scan) or `fitted_profile_source` (a fitted composite).
+    Built via `measured_profile_source` (a scan) or `fitted_profile_source` (a profile function). Every ray has the
+    same weight. ``stratified``: the polar draws (see `_sample_u_phi`), independent photons by default.
     """
 
     position: jnp.ndarray
@@ -458,6 +470,7 @@ class MeasuredProfileSource(NamedTuple):
     is_collimator: jnp.ndarray
     intensity: jnp.ndarray = 1.0
     wavelength: object = None
+    stratified: jnp.ndarray = False
 
     def __call__(self, n_photons, key, n_medium=None):
         return sample_measured_profile_rays(
@@ -472,6 +485,7 @@ class MeasuredProfileSource(NamedTuple):
             self.intensity,
             n_photons,
             key,
+            self.stratified,
         )
 
 
@@ -483,9 +497,11 @@ def measured_profile_source(
     intensity=1_000_000,
     wavelength=None,
     roll_symmetric=False,
+    stratified=False,
 ):
     """Build a MeasuredProfileSource from a common_profiles/<sample_id>.npz scan.
 
+    stratified : the polar draws stratified (an expectation only) instead of independent photons; see `_sample_u_phi`.
     roll_symmetric : diffusers only. Draw the azimuth uniformly instead of from the scan's roll sweeps. The polar angle is still drawn from
         the scan's marginal CDF, the mean over the sweeps, so the diffuser is one axisymmetric profile. Use it when the roll structure of
         a scan is taken to belong to the scan (a tilt of the axis, noise) and not to the device.
@@ -518,17 +534,51 @@ def measured_profile_source(
         is_collimator=jnp.asarray(device_type != "diffuser"),
         intensity=jnp.asarray(float(intensity), dtype=jnp.float32),
         wavelength=wl,
+        stratified=jnp.asarray(bool(stratified)),
     )
 
 
 def fitted_profile_source(
-    position, direction, params, alpha_max, intensity=1_000_000, wavelength=None
+    position,
+    direction,
+    params,
+    alpha_max,
+    intensity=1_000_000,
+    wavelength=None,
+    profile="composite",
+    nodes_deg=None,
+    stratified=False,
 ):
-    """Build a MeasuredProfileSource from an already-fitted composite(w,p,a0,s) model
-    instead of a measured grid -- phi-uniform, so is_collimator=False (the pole-embedding
-    convention alpha already assumes).
+    """Build a MeasuredProfileSource from a profile function instead of a measured grid: drawn from the profile itself,
+    every ray with the same weight, so a photon source (with ``stratified`` False) as well as an expectation's.
+
+    ``profile``, ``params`` and ``nodes_deg`` as :func:`differentiable_profile_source` takes them, evaluated with the
+    same :func:`profile_intensity` (``composite`` with its halo, the table forms, ...), out to ``alpha_max`` (deg).
+    Azimuth uniform (is_collimator=False: the device's axis is the local +x, as the differentiable source's). The
+    inverse-CDF table has the scans' shape (N_FINE_U polar points, so the sources stack) on a grid in alpha,
+    ``alpha_max t^2`` for t uniform, fine near the axis where a collimator's beam and edge are (about 0.008 deg at
+    3 deg, 0.045 deg at 90 deg); the density is constant per solid angle between its points.
     """
-    fine_u, marginal_cdf, fine_phi, cond = build_fit_cdf(params, alpha_max)
+    if profile not in PROFILE_FORMS:
+        raise ValueError(f"profile must be one of {PROFILE_FORMS}, got {profile!r}")
+    if profile == "table_halo" and nodes_deg is None:
+        raise ValueError("table_halo needs its core's nodes (nodes_deg)")
+    if nodes_deg is not None and profile not in ("table", "table_cubic", "table_halo"):
+        raise ValueError(f"nodes_deg is for the table forms, not {profile!r}")
+    p = jnp.zeros(N_PROFILE_PARAMS, dtype=jnp.float32).at[: len(params)].set(jnp.asarray(params, dtype=jnp.float32))
+    table_u = None if nodes_deg is None else jnp.asarray(
+        (_core_u if profile == "table_halo" else _table_u)(nodes_deg))
+    alpha = float(alpha_max) * np.linspace(1.0, 0.0, N_FINE_U) ** 2     # decreasing alpha: increasing u
+    fine_u = np.cos(np.radians(alpha))
+    density = np.clip(np.asarray(profile_intensity(jnp.asarray(alpha, dtype=jnp.float32), p,
+                                                   PROFILE_FORMS.index(profile), table_u), dtype=np.float64), 0.0, None)
+    marginal_cdf = np.concatenate([[0.0], np.cumsum(0.5 * (density[1:] + density[:-1]) * np.diff(fine_u))])
+    if not marginal_cdf[-1] > 0:
+        raise ValueError(f"the {profile} profile at {list(params)} has no light inside {alpha_max} deg")
+    marginal_cdf = marginal_cdf / marginal_cdf[-1]
+    n_phi = 200                                                          # the scans' azimuth grid, so the sources stack
+    fine_phi = np.linspace(0.0, 360.0, n_phi)
+    cond = np.tile(np.linspace(0.0, 1.0, n_phi), (N_FINE_U, 1))
 
     rotation_axis, rotation_angle = _axis_angle_from_x_axis(
         jnp.asarray(direction, dtype=jnp.float32)
@@ -546,6 +596,7 @@ def fitted_profile_source(
         is_collimator=jnp.asarray(False),
         intensity=jnp.asarray(float(intensity), dtype=jnp.float32),
         wavelength=wl,
+        stratified=jnp.asarray(bool(stratified)),
     )
 
 
@@ -564,6 +615,7 @@ PROFILE_FORMS = (
     "sk_beam",
     "table",
     "table_cubic",
+    "table_halo",
 )  # index = DifferentiableProfileSource.profile_id
 
 # The default nodes (deg) of the profile table: the best 36 of the scans' whole degrees, found by dynamic programming with
@@ -650,24 +702,46 @@ def _profile_sk_beam(alpha_deg, params):
 # parameters give a strictly decreasing, positive profile, and a parameter is a relative drop, comparable from the core to the tail. Linear in cos(alpha)
 # between the nodes, which is how the measured source interpolates a scan. Build a source at the starting table (a measured mean profile, say): its
 # directions are drawn from it, and fitting the l_i then moves only the ray weights.
+#
+# The nodes: a source built with its own (differentiable_profile_source's nodes_deg) carries them, so sources with different nodes, and different numbers of nodes,
+# work side by side (a collimator's table, dense in the core, next to a diffuser's). A source without its own uses the nodes registered with set_table_nodes when it
+# is traced. Either way the profile functions see cos(node) at _TABLE_LEN nodes, from the axis outwards: the real nodes (0 to 90 deg, cos >= 0), then padding nodes
+# beyond 90 deg (cos < 0), so that every source's nodes have one shape (sources of one kind stack, as CalibrationForward maps them). The gaps into padding nodes have a
+# fixed drop and no parameter; the profile is only evaluated inside the cap (alpha <= 90 deg), on the real nodes, where it is the profile on the real nodes alone.
+_TABLE_LEN = (
+    N_PROFILE_PARAMS + 1
+)  # nodes carried, padding included: one log-drop per gap, so at most this many real nodes
 _TABLE_STATE = {}  # the registered nodes: set_table_nodes fills it (at import, with the defaults)
 _TABLE_MAX_LOGDROP = 10.0  # exp(l) is capped here, far beyond any drop the data can see
 _TABLE_FLAT_SLOPE = 1e-12  # d ln v / d cos(alpha) below this is flat for the cubic form (and 1/slope^2 stays finite in float32)
 
 
+def _check_table_nodes(nodes_deg):
+    nodes = np.asarray(nodes_deg, dtype=np.float64)
+    if nodes.ndim != 1 or len(nodes) < 3 or len(nodes) > _TABLE_LEN:
+        raise ValueError(f"the table needs 3 to {_TABLE_LEN} nodes, got {nodes.shape}")
+    if nodes[0] != 0.0 or nodes[-1] != 90.0 or np.any(np.diff(nodes) <= 0):
+        raise ValueError("the table nodes must increase strictly from 0 to 90 deg")
+    return nodes
+
+
+def _table_u(nodes_deg):
+    """-> (_TABLE_LEN,) float32: cos of the nodes from the axis outwards, the real ones then padding nodes evenly beyond 90 deg (cos < 0)."""
+    nodes = _check_table_nodes(nodes_deg)
+    pad = np.linspace(90.0, 179.0, _TABLE_LEN - len(nodes) + 1)[1:]
+    return np.cos(np.radians(np.concatenate([nodes, pad]))).astype(np.float32)
+
+
 def set_table_nodes(nodes_deg):
     """Register the nodes (deg) of the profile table: strictly increasing from 0 to 90, at most N_PROFILE_PARAMS + 1 of them (a log-drop per gap).
 
-    The nodes are constants of the traced profile functions, so register them before a source is built or anything is traced; registering
-    different nodes later clears JAX's compilation caches. A source's parameters are the log-drops between the nodes registered when it is used."""
-    nodes = np.asarray(nodes_deg, dtype=np.float64)
-    if nodes.ndim != 1 or len(nodes) < 3 or len(nodes) - 1 > N_PROFILE_PARAMS:
-        raise ValueError(f"the table needs 3 to {N_PROFILE_PARAMS + 1} nodes, got {nodes.shape}")
-    if nodes[0] != 0.0 or nodes[-1] != 90.0 or np.any(np.diff(nodes) <= 0):
-        raise ValueError("the table nodes must increase strictly from 0 to 90 deg")
+    These are the nodes of every table source built without its own (differentiable_profile_source's ``nodes_deg``), and of
+    :func:`profile_intensity` called without ``table_u``. They are constants of the traced profile functions, so register them before such a
+    source is used or anything is traced; registering different nodes later clears JAX's compilation caches."""
+    nodes = _check_table_nodes(nodes_deg)
     new = dict(
         nodes=nodes.astype(np.float32),
-        u=np.cos(np.radians(nodes))[::-1].astype(np.float32),
+        table_u=_table_u(nodes),
         n_gaps=len(nodes) - 1,
     )
     changed = bool(_TABLE_STATE) and not np.array_equal(_TABLE_STATE["nodes"], new["nodes"])
@@ -685,11 +759,20 @@ def get_table_nodes():
 set_table_nodes(TABLE_ANGLES_DEG)
 
 
-def _profile_table(alpha_deg, params):
-    # params (l_0, ..., l_{n_gaps-1}): the log-drops between the registered nodes; the rest is padding. 1 on axis.
-    drops = jnp.exp(jnp.minimum(params[: _TABLE_STATE["n_gaps"]], _TABLE_MAX_LOGDROP))
-    v = jnp.exp(-jnp.concatenate([jnp.zeros(1), jnp.cumsum(drops)]))
-    return jnp.interp(jnp.cos(jnp.radians(alpha_deg)), jnp.asarray(_TABLE_STATE["u"]), v[::-1])
+def _table_log_v(params, table_u):
+    """ln v at the nodes from the axis outwards (_TABLE_LEN,), and which nodes are real. params (l_0, ..., l_{n_gaps-1}): the log-drops between
+    the real nodes, the rest padding (ignored); a gap into a padding node drops by a fixed 1."""
+    real = table_u >= 0.0
+    l = params[: _TABLE_LEN - 1]
+    l = jnp.pad(l, (0, _TABLE_LEN - 1 - l.shape[0]))
+    drops = jnp.where(real[1:], jnp.exp(jnp.minimum(l, _TABLE_MAX_LOGDROP)), 1.0)
+    return jnp.concatenate([jnp.zeros(1), -jnp.cumsum(drops)]), real
+
+
+def _profile_table(alpha_deg, params, table_u):
+    # Linear in cos(alpha) between the nodes; 1 on axis.
+    ln_v, _ = _table_log_v(params, table_u)
+    return jnp.interp(jnp.cos(jnp.radians(alpha_deg)), table_u[::-1], jnp.exp(ln_v)[::-1])
 
 
 # The 'table_cubic' profile: the parameters and nodes of 'table', but ln v is carried between the nodes by a monotone cubic in cos(alpha) (Fritsch-Carlson, the slopes of
@@ -697,12 +780,13 @@ def _profile_table(alpha_deg, params):
 # cos(alpha) at the nodes for any parameters and this cubic never overshoots them, so the profile stays positive, 1 on axis and non-increasing. Where a neighbouring secant is
 # flat (below _TABLE_FLAT_SLOPE, which takes in drops that underflow) the slope at the node is 0: the divisions are guarded by a where whose unused branch is kept finite, and
 # no secant that is divided by is smaller than the threshold, so the gradient has no NaN there either. 'table' (the straight lines) is unchanged and stays as the backup form.
-def _profile_table_cubic(alpha_deg, params):
-    drops = jnp.exp(jnp.minimum(params[: _TABLE_STATE["n_gaps"]], _TABLE_MAX_LOGDROP))
-    y = (-jnp.concatenate([jnp.zeros(1), jnp.cumsum(drops)]))[
+def _profile_table_cubic(alpha_deg, params, table_u):
+    ln_v, real = _table_log_v(params, table_u)
+    y = ln_v[
         ::-1
-    ]  # ln v at the nodes, by increasing cos(alpha): non-decreasing
-    u = jnp.asarray(_TABLE_STATE["u"])
+    ]  # ln v at the nodes, by increasing cos(alpha): non-decreasing (the padding nodes first)
+    u = table_u[::-1]
+    p = jnp.sum(~real)  # the first real node by increasing cos(alpha): 90 deg
     h = jnp.diff(u)
     s = jnp.diff(y) / h  # the secant slopes (>= 0)
     sa, sb, ha, hb = s[:-1], s[1:], h[:-1], h[1:]
@@ -714,7 +798,9 @@ def _profile_table_cubic(alpha_deg, params):
     d = jnp.concatenate(
         [s[:1], jnp.where(both, (w1 + w2) / (w1 / sa_safe + w2 / sb_safe), 0.0), s[-1:]]
     )
-    x = jnp.clip(jnp.cos(jnp.radians(alpha_deg)), u[0], u[-1])
+    # The 90 deg node is an end, whatever padding is below it: its slope is the adjacent real secant, as with no padding.
+    d = jnp.where(jnp.arange(d.shape[0]) == p, s[jnp.minimum(p, s.shape[0] - 1)], d)
+    x = jnp.clip(jnp.cos(jnp.radians(alpha_deg)), u[p], u[-1])
     k = jnp.clip(jnp.searchsorted(u, x, side="right") - 1, 0, u.shape[0] - 2)
     t = (x - u[k]) / h[k]
     t2, t3 = t * t, t * t * t
@@ -727,21 +813,91 @@ def _profile_table_cubic(alpha_deg, params):
     return jnp.exp(ln_v)
 
 
-def profile_intensity(alpha_deg, params, profile_id):
+# The 'table_halo' profile: a core carried by nodes plus a halo that is a function, added, so the core's nodes cannot switch the halo off. A collimator's
+# beam is a flat top, an edge and the edge's skirt, measured out to the scan's corner (4.25 deg in water), and beyond them a slowly falling halo that is not
+# measured past the corner. The nodes take what is measured and sharp; the power law takes the rest out to the cap.
+#   v(alpha) = core(alpha) + hp (max(alpha, alpha_end) / 4 deg)^-n
+# params (ln hp, n, u_1, ..., u_K): the halo's level at _HALO_REF (in ln) and its index, then the core's ln v at its nodes 1..K (node 0, the axis, is 0:
+# the overall scale, which the sources cannot see). The core runs from the axis to its last node alpha_end and is zero beyond it; between its nodes ln v
+# is a piecewise cubic in cos(alpha) through the node values (Fritsch-Carlson slopes, scipy's PchipInterpolator, the end slopes the adjacent secants),
+# which never overshoots the nodes, so the core is positive wherever it is defined, and is not held monotone: any node values are a profile. Under the core
+# the halo is held at its level at alpha_end, the composite form's halo below its edge, so beyond alpha_end the halo is the composite's exactly and the core
+# carries whatever the profile has above it inside. Every parameter is a ln of an intensity at one place, so none of them can take the light behind it away
+# (as a log-drop of the 'table' forms does once it is large), and the derivative in ln hp is the halo itself, never zero.
+# The nodes are the source's own (differentiable_profile_source's nodes_deg, from 0 to alpha_end): cos(node) from the axis outwards, then padding entries
+# below -1 that are no angle, so a source's nodes have one shape (_TABLE_LEN) as the other table forms'.
+_CORE_PAD = -2.0  # cos(node) of the first padding entry of a 'table_halo' source's nodes; the next are -3, -4, ...
+_CORE_MAX_NODES = N_PROFILE_PARAMS - 1  # the axis and up to this many minus one u's after (ln hp, n)
+
+
+def _check_core_nodes(nodes_deg):
+    nodes = np.asarray(nodes_deg, dtype=np.float64)
+    if nodes.ndim != 1 or len(nodes) < 2 or len(nodes) > _CORE_MAX_NODES:
+        raise ValueError(f"the core needs 2 to {_CORE_MAX_NODES} nodes, got {nodes.shape}")
+    if nodes[0] != 0.0 or nodes[-1] > 90.0 or np.any(np.diff(nodes) <= 0):
+        raise ValueError("the core's nodes must increase strictly from 0 to at most 90 deg")
+    return nodes
+
+
+def _core_u(nodes_deg):
+    """-> (_TABLE_LEN,) float32: cos of the core's nodes from the axis outwards, then padding entries _CORE_PAD, _CORE_PAD - 1, ..."""
+    nodes = _check_core_nodes(nodes_deg)
+    pad = _CORE_PAD - np.arange(_TABLE_LEN - len(nodes))
+    return np.concatenate([np.cos(np.radians(nodes)), pad]).astype(np.float32)
+
+
+def _profile_table_halo(alpha_deg, params, table_u):
+    real = table_u > _CORE_PAD + 0.5
+    n_real = jnp.sum(real)
+    y = jnp.concatenate([jnp.zeros(1), params[2:], jnp.zeros(_TABLE_LEN - 1 - (params.shape[0] - 2))])
+    y = jnp.where(real, y, y[n_real - 1])  # the padding level with the last node: flat secants, and no part in the cubic
+    u, y = table_u[::-1], y[::-1]  # by increasing cos(alpha): the padding first
+    p = _TABLE_LEN - n_real  # alpha_end, the first real node by increasing cos(alpha)
+    h = jnp.diff(u)
+    s = jnp.diff(y) / h
+    sa, sb, ha, hb = s[:-1], s[1:], h[:-1], h[1:]
+    w1, w2 = 2 * hb + ha, hb + 2 * ha
+    both = (sa * sb > 0) & (jnp.abs(sa) > _TABLE_FLAT_SLOPE) & (jnp.abs(sb) > _TABLE_FLAT_SLOPE)  # an extremum or a flat secant: slope 0
+    sa_safe, sb_safe = jnp.where(both, sa, 1.0), jnp.where(both, sb, 1.0)
+    d = jnp.concatenate([s[:1], jnp.where(both, (w1 + w2) / (w1 / sa_safe + w2 / sb_safe), 0.0), s[-1:]])
+    d = jnp.where(jnp.arange(d.shape[0]) == p, s[jnp.minimum(p, s.shape[0] - 1)], d)  # alpha_end is an end
+    cos_a = jnp.cos(jnp.radians(alpha_deg))
+    x = jnp.clip(cos_a, u[p], u[-1])
+    k = jnp.clip(jnp.searchsorted(u, x, side="right") - 1, p, u.shape[0] - 2)
+    t = (x - u[k]) / h[k]
+    t2, t3 = t * t, t * t * t
+    ln_core = (
+        (2 * t3 - 3 * t2 + 1) * y[k]
+        + (t3 - 2 * t2 + t) * h[k] * d[k]
+        + (3 * t2 - 2 * t3) * y[k + 1]
+        + (t3 - t2) * h[k] * d[k + 1]
+    )
+    alpha_end = jnp.degrees(jnp.arccos(u[p]))
+    core = jnp.where(cos_a >= u[p], jnp.exp(ln_core), 0.0)
+    halo = jnp.exp(params[0]) * _power(jnp.maximum(alpha_deg, alpha_end) / _HALO_REF, -params[1])
+    return core + halo
+
+
+def profile_intensity(alpha_deg, params, profile_id, table_u=None):
     """Relative intensity per solid angle at off-axis angle ``alpha_deg`` for profile ``profile_id``
     (an index into PROFILE_FORMS). ``params`` is a length-N_PROFILE_PARAMS array, padded for the
-    shorter forms."""
+    shorter forms. ``table_u``: the table forms' nodes, a source's own (its ``table_u``); None, the
+    nodes registered with :func:`set_table_nodes` ('table_halo' always needs its own). The other forms ignore it."""
+    if table_u is None:
+        table_u = jnp.asarray(_TABLE_STATE["table_u"])
     return jax.lax.switch(
         profile_id,
         (
-            _profile_composite,
-            _profile_super_gaussian,
-            _profile_sk_beam,
+            lambda a, p, t: _profile_composite(a, p),
+            lambda a, p, t: _profile_super_gaussian(a, p),
+            lambda a, p, t: _profile_sk_beam(a, p),
             _profile_table,
             _profile_table_cubic,
+            _profile_table_halo,
         ),
         alpha_deg,
         params,
+        table_u,
     )
 
 
@@ -763,6 +919,7 @@ def sample_differentiable_profile_rays(
     intensity,
     n_photons,
     key,
+    table_u=None,
 ):
     key_u, key_phi = random.split(key)
     # The proposal: the profile at `proposal` per solid angle, binned in alpha, mixed with a uniform share.
@@ -771,7 +928,7 @@ def sample_differentiable_profile_rays(
     edges = jnp.linspace(0.0, alpha_cut_deg, _PROPOSAL_BINS + 1)
     u_edges = jnp.cos(jnp.radians(edges))
     du = u_edges[:-1] - u_edges[1:]
-    p_mid = profile_intensity(0.5 * (edges[1:] + edges[:-1]), proposal, profile_id) * du
+    p_mid = profile_intensity(0.5 * (edges[1:] + edges[:-1]), proposal, profile_id, table_u) * du
     mass = (1 - _PROPOSAL_UNIFORM) * p_mid / jnp.sum(p_mid) + _PROPOSAL_UNIFORM * du / jnp.sum(du)
     cdf = jnp.concatenate([jnp.zeros(1), jnp.cumsum(mass)])
 
@@ -791,7 +948,7 @@ def sample_differentiable_profile_rays(
 
     # Each ray weighted by the profile over the density it was drawn from reproduces the profile;
     # normalising over the batch makes the weights sum to `intensity` exactly.
-    rel = profile_intensity(jnp.degrees(polar), params, profile_id) / (mass[b] / du[b])
+    rel = profile_intensity(jnp.degrees(polar), params, profile_id, table_u) / (mass[b] / du[b])
     photon_weights = intensity * rel / jnp.sum(rel)
     return ray_vectors, ray_origins, photon_weights
 
@@ -815,6 +972,7 @@ class DifferentiableProfileSource(NamedTuple):
     alpha_cut: jnp.ndarray  # deg, half-angle of the sampled cap
     intensity: jnp.ndarray = 1.0
     wavelength: object = None
+    table_u: object = None  # the table forms' own nodes, (N_PROFILE_PARAMS + 1,) cos(node) padded; None: the nodes registered with set_table_nodes
 
     def __call__(self, n_photons, key, n_medium=None):
         return sample_differentiable_profile_rays(
@@ -828,11 +986,19 @@ class DifferentiableProfileSource(NamedTuple):
             self.intensity,
             n_photons,
             key,
+            self.table_u,
         )
 
 
 def differentiable_profile_source(
-    position, direction, params, alpha_cut, profile="table", intensity=1_000_000, wavelength=None
+    position,
+    direction,
+    params,
+    alpha_cut,
+    profile="table",
+    intensity=1_000_000,
+    wavelength=None,
+    nodes_deg=None,
 ):
     """Build a :class:`DifferentiableProfileSource`.
 
@@ -841,15 +1007,34 @@ def differentiable_profile_source(
     params : sequence
         Profile parameters, angles in degrees: ``table`` (l_0, ..., l_{n-1}), the log-drops between the nodes registered with :func:`set_table_nodes`, the
         form a fit takes; ``table_cubic``, the same parameters with a monotone cubic through the nodes in place of straight lines; ``composite`` (w, p, a0, s[, hp, n, h1, lam]), a super-Gaussian core with a Fermi edge and an optional halo, the form of a truth
-        source (a collimator's profile, where the water scans end at 4.25 deg); ``super_gaussian`` (w, p); ``sk_beam`` (sigbm,). Also the
+        source (a collimator's profile, where the water scans end at 4.25 deg); ``super_gaussian`` (w, p); ``sk_beam`` (sigbm,);
+        ``table_halo`` (ln hp, n, u_1, ..., u_K), a core on its own nodes plus a power-law halo (``nodes_deg``). Also the
         proposal the directions are drawn from: build the source at the profile a fit will stay near.
     alpha_cut : float
         Half-angle (deg) of the sampled cap; must contain all the emitted light.
     profile : str
         One of PROFILE_FORMS.
+    nodes_deg : sequence or None
+        The table forms' nodes (deg, strictly increasing from 0 to 90, at most N_PROFILE_PARAMS + 1), carried by this
+        source, so that sources with different nodes can be used together; ``params`` are then the log-drops between them.
+        None: the nodes registered with :func:`set_table_nodes` when the source is traced. Only for the table forms.
+        ``table_halo`` needs its own: the core's nodes, strictly increasing from 0 to its last node alpha_end (at most 90
+        deg, at most N_PROFILE_PARAMS - 1 of them), and ``params`` (ln hp, n, u_1, ..., u_K), one u for every node but the
+        axis's (see the comment above :func:`_profile_table_halo`).
     """
     if profile not in PROFILE_FORMS:
         raise ValueError(f"profile must be one of {PROFILE_FORMS}, got {profile!r}")
+    if nodes_deg is not None and profile not in ("table", "table_cubic", "table_halo"):
+        raise ValueError(f"nodes_deg is for the table forms, not {profile!r}")
+    if profile == "table_halo":
+        if nodes_deg is None:
+            raise ValueError("table_halo needs its core's nodes (nodes_deg)")
+        _check_core_nodes(nodes_deg)
+        if len(params) != len(nodes_deg) + 1:
+            raise ValueError(f"table_halo takes (ln hp, n) and a u for each of the {len(nodes_deg) - 1} core nodes past the axis: "
+                             f"{len(nodes_deg) + 1} parameters, got {len(params)}")
+    elif nodes_deg is not None and len(params) > len(nodes_deg) - 1:
+        raise ValueError(f"{len(params)} log-drops for {len(nodes_deg) - 1} gaps between the nodes")
     p = (
         jnp.zeros(N_PROFILE_PARAMS, dtype=jnp.float32)
         .at[: len(params)]
@@ -869,6 +1054,7 @@ def differentiable_profile_source(
         alpha_cut=jnp.asarray(float(alpha_cut), dtype=jnp.float32),
         intensity=jnp.asarray(float(intensity), dtype=jnp.float32),
         wavelength=wl,
+        table_u=None if nodes_deg is None else jnp.asarray((_core_u if profile == "table_halo" else _table_u)(nodes_deg)),
     )
 
 

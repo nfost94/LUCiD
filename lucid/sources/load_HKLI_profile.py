@@ -1,8 +1,8 @@
 """Load the Warwick goniometer scans of the HK calibration injectors and build their 2D
 inverse-CDF sampling tables.
 
-Pure numpy, one-time setup, used by measured_profile_source and fitted_profile_source
-(lucid.sources.calibration_sources).
+Pure numpy, one-time setup, used by measured_profile_source (lucid.sources.calibration_sources); fitted_profile_source
+builds its tables from a profile function there.
 """
 
 from pathlib import Path
@@ -158,27 +158,6 @@ def composite_profile(alpha_deg, w, p, a0, s):
     core = np.exp(-((np.asarray(alpha_deg) / max(w, 1e-6)) ** (2 * p)))
     edge = 1.0 / (1.0 + np.exp((np.asarray(alpha_deg) - a0) / max(s, 1e-6)))
     return core * edge
-
-
-def build_fit_cdf(params, alpha_max, n_fine_u=N_FINE_U, n_fine_phi=200):
-    """(fine_u, marginal_cdf, fine_phi, cond) tables for a fitted composite(w,p,a0,s)
-    model, same shape as build_profile_cdf -- phi-uniform (rank-1 in u), so cond comes out
-    exactly flat in phi with no special-casing. alpha is the true off-boresight polar angle
-    from a real pole (for both device types, once fit_common_profile has recentered the
-    collimator's real 2D scan into it), so u=cos(alpha) is already the flat measure -- same
-    "no jacobian" property build_2d_cdf_u relies on, just built directly here since the
-    density has no phi structure to integrate out.
-    """
-    fine_u = np.linspace(np.cos(np.radians(alpha_max)), 1.0, n_fine_u)
-    alpha_deg = np.degrees(np.arccos(np.clip(fine_u, -1.0, 1.0)))
-    density_u = np.clip(composite_profile(alpha_deg, *params), 0, None)
-    marginal_cdf = np.concatenate(
-        [[0.0], np.cumsum(0.5 * (density_u[1:] + density_u[:-1]) * np.diff(fine_u))]
-    )
-    marginal_cdf = marginal_cdf / marginal_cdf[-1]
-    fine_phi = np.linspace(0.0, 360.0, n_fine_phi)
-    cond = np.tile(np.linspace(0.0, 1.0, n_fine_phi), (n_fine_u, 1))
-    return fine_u, marginal_cdf, fine_phi, cond
 
 
 def build_profile_cdf(common_profiles_dir, sample_id):

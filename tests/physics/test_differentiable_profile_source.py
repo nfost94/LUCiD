@@ -50,7 +50,9 @@ def _binned(src, edges, key, n=400_000):
     h, _ = np.histogram(_angles(d), edges, weights=np.asarray(w))
     sa = np.cos(np.radians(edges[:-1])) - np.cos(np.radians(edges[1:]))
     centres = 0.5 * (edges[1:] + edges[:-1])
-    expect = np.asarray(profile_intensity(jnp.asarray(centres), src.params, src.profile_id))
+    expect = np.asarray(
+        profile_intensity(jnp.asarray(centres), src.params, src.profile_id, src.table_u)
+    )
     measured = h / sa
     return measured / measured.max(), expect / expect.max()
 
@@ -351,3 +353,222 @@ def test_set_table_nodes_registers_other_nodes_and_can_be_restored():
     finally:
         set_table_nodes(default)
     np.testing.assert_allclose(get_table_nodes(), default)
+
+
+# Two node sets of different sizes: a collimator-like table (dense in the core) and a coarse diffuser-like one.
+NODES_CORE = np.array([0.0, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 6.0, 10.0, 20.0, 40.0, 90.0])
+NODES_WIDE = np.array([0.0, 10.0, 30.0, 50.0, 70.0, 90.0])
+
+
+def _table_on(nodes, scale):
+    """A strictly decreasing profile, 1 on axis, at `nodes`, and its log-drops."""
+    v = (np.exp(-((nodes / scale) ** 2)) + 1e-3) / (1 + 1e-3)
+    return v, tuple(float(l) for l in np.log(-np.log(v[1:] / v[:-1])))
+
+
+@pytest.mark.parametrize("profile", ["table", "table_cubic"])
+def test_own_nodes_match_the_registered_nodes(profile):
+    # A source carrying its nodes is the same profile as one using the same nodes registered, between the nodes too.
+    default = get_table_nodes()
+    pid = PROFILE_FORMS.index(profile)
+    v, l = _table_on(NODES_CORE, 3.0)
+    a = jnp.linspace(0.0, 90.0, 721)
+    own = differentiable_profile_source(
+        POSITION, DIRECTION, l, 90.0, profile=profile, nodes_deg=NODES_CORE
+    )
+    try:
+        set_table_nodes(NODES_CORE)
+        reg = differentiable_profile_source(POSITION, DIRECTION, l, 90.0, profile=profile)
+        expect = np.asarray(profile_intensity(a, reg.params, pid))
+    finally:
+        set_table_nodes(default)
+    got = np.asarray(profile_intensity(a, own.params, pid, own.table_u))
+    np.testing.assert_allclose(got, expect, rtol=1e-5, atol=1e-9)
+    np.testing.assert_allclose(
+        np.asarray(
+            profile_intensity(
+                jnp.asarray(NODES_CORE, dtype=jnp.float32), own.params, pid, own.table_u
+            )
+        ),
+        v,
+        rtol=2e-4,
+    )
+    np.testing.assert_allclose(
+        get_table_nodes(), default
+    )  # the registry is untouched by a source's own nodes
+
+
+@pytest.mark.parametrize("profile", ["table", "table_cubic"])
+def test_sources_with_different_nodes_side_by_side(profile):
+    # Two sources with different numbers of nodes, in one process and with the registry at its default: each reproduces its own table at its own
+    # nodes, the two stack (one shape, as CalibrationForward maps sources of one kind), and the weighted rays reproduce each profile.
+    pid = PROFILE_FORMS.index(profile)
+    v_c, l_c = _table_on(NODES_CORE, 3.0)
+    v_w, l_w = _table_on(NODES_WIDE, 40.0)
+    core = differentiable_profile_source(
+        POSITION, DIRECTION, l_c, 90.0, profile=profile, nodes_deg=NODES_CORE
+    )
+    wide = differentiable_profile_source(
+        POSITION, DIRECTION, l_w, 90.0, profile=profile, nodes_deg=NODES_WIDE
+    )
+    for src, nodes, v in ((core, NODES_CORE, v_c), (wide, NODES_WIDE, v_w)):
+        got = profile_intensity(jnp.asarray(nodes, dtype=jnp.float32), src.params, pid, src.table_u)
+        np.testing.assert_allclose(np.asarray(got), v, rtol=2e-4)
+    stacked = jax.tree_util.tree_map(lambda *xs: jnp.stack(xs), core, wide)
+    assert stacked.table_u.shape == (2, N_PROFILE_PARAMS + 1)
+    measured, expect = _binned(wide, np.linspace(0, 90.0, 46), jax.random.PRNGKey(11))
+    bright = expect > 0.01
+    np.testing.assert_allclose(measured[bright], expect[bright], rtol=0.05, atol=0.005)
+
+
+def test_own_nodes_gradient_is_finite_and_ignores_the_padding():
+    # The derivative with respect to the log-drops: finite, nonzero for the real gaps only, and equal to a central difference.
+    pid = PROFILE_FORMS.index("table_cubic")
+    _, l = _table_on(NODES_WIDE, 40.0)
+    src = differentiable_profile_source(
+        POSITION, DIRECTION, l, 90.0, profile="table_cubic", nodes_deg=NODES_WIDE
+    )
+    angles = jnp.linspace(0.0, 90.0, 181)
+    f = lambda q: jnp.sum(profile_intensity(angles, q, pid, src.table_u))
+    g = np.asarray(jax.grad(f)(src.params))
+    n_gaps = len(NODES_WIDE) - 1
+    assert np.all(np.isfinite(g)) and np.all(g[:n_gaps] != 0.0) and np.all(g[n_gaps:] == 0.0)
+    for i in range(n_gaps):
+        e = jnp.zeros(N_PROFILE_PARAMS).at[i].set(0.02)
+        np.testing.assert_allclose(
+            g[i], float((f(src.params + e) - f(src.params - e)) / 0.04), rtol=2e-2, atol=1e-6
+        )
+
+
+def test_own_nodes_are_checked():
+    _, l = _table_on(NODES_WIDE, 40.0)
+    for bad in ([0.0, 90.0], [1.0, 40.0, 90.0], [0.0, 50.0, 40.0, 90.0]):
+        with pytest.raises(ValueError):
+            differentiable_profile_source(POSITION, DIRECTION, (0.0,), 90.0, nodes_deg=bad)
+    with pytest.raises(ValueError):  # more log-drops than gaps
+        differentiable_profile_source(POSITION, DIRECTION, l + (0.0,), 90.0, nodes_deg=NODES_WIDE)
+    with pytest.raises(ValueError):  # nodes on a form without them
+        differentiable_profile_source(
+            POSITION, DIRECTION, (36.0, 1.6), 60.0, profile="super_gaussian", nodes_deg=NODES_WIDE
+        )
+
+
+# 'table_halo': the collimator HALO's composite as a core on nodes plus the power law, the core the composite less the halo held at its level under the core.
+CORE_NODES = np.array([0.0, 1.3, 1.65, 1.85, 2.0, 2.1, 2.2, 2.3, 2.4, 2.5, 2.6, 2.7, 2.8, 2.9, 3.0, 3.1, 3.25, 3.4])
+
+
+def _composite_np(a, w, p, a0, s, hp, n, h1, lam):
+    a = np.asarray(a, dtype=np.float64)
+    core = np.exp(-((a / w) ** (2 * p))) / (1.0 + np.exp(np.clip((a - a0) / s, -50, 50)))
+    return core + hp * (np.maximum(a, a0) / 4.0) ** -n + h1 * np.exp(-np.maximum(a - a0, 0.0) / lam)
+
+
+def _table_halo_of(halo=HALO, nodes=CORE_NODES):
+    """(params, scale): the 'table_halo' parameters of a composite (1 on axis after dividing by scale), and that scale."""
+    hp, n, a_end = halo[4], halo[5], nodes[-1]
+    fit_halo = lambda a: hp * (np.maximum(a, a_end) / 4.0) ** -n
+    scale = _composite_np(0.0, *halo) - fit_halo(0.0)
+    u = np.log((_composite_np(nodes, *halo) - fit_halo(nodes)) / scale)
+    return (float(np.log(hp / scale)), float(n)) + tuple(float(x) for x in u[1:]), scale
+
+
+def _halo_source(params=None, nodes=CORE_NODES, cut=90.0):
+    params = _table_halo_of(nodes=nodes)[0] if params is None else params
+    return differentiable_profile_source(POSITION, DIRECTION, params, cut, profile="table_halo", nodes_deg=nodes)
+
+
+def test_table_halo_returns_its_nodes_and_the_composite_halo_beyond_its_core():
+    src = _halo_source()
+    pid = PROFILE_FORMS.index("table_halo")
+    params, scale = _table_halo_of()
+    at = lambda a: np.asarray(profile_intensity(jnp.asarray(a, dtype=jnp.float32), src.params, pid, src.table_u))
+    np.testing.assert_allclose(at(CORE_NODES), _composite_np(CORE_NODES, *HALO) / scale, rtol=2e-4)
+    far = np.array([6.0, 10.0, 30.0, 60.0, 89.0])  # past the skirt: the composite is its power law alone
+    np.testing.assert_allclose(at(far), np.exp(params[0]) * (far / 4.0) ** -params[1], rtol=1e-5)
+    np.testing.assert_allclose(at(far), _composite_np(far, *HALO) / scale, rtol=1e-4)
+
+
+def test_table_halo_core_cannot_switch_the_halo_off():
+    # Every core node pushed far down (the failure of the log-drops at an edge): the light beyond the core is the halo, unchanged, and its derivative in
+    # ln hp is the halo itself; no core parameter moves it.
+    pid = PROFILE_FORMS.index("table_halo")
+    src = _halo_source()
+    n_core = len(CORE_NODES) - 1
+    dark = src.params.at[2 : 2 + n_core].set(-50.0)
+    far = jnp.asarray([3.5, 5.0, 10.0, 45.0, 89.0])
+    f = lambda q: profile_intensity(far, q, pid, src.table_u)
+    np.testing.assert_allclose(np.asarray(f(dark)), np.asarray(f(src.params)), rtol=1e-6)
+    J = np.asarray(jax.jacfwd(f)(dark))
+    assert np.all(np.isfinite(J))
+    np.testing.assert_allclose(J[:, 0], np.asarray(f(dark)), rtol=1e-5)  # d v / d ln hp = the halo
+    assert np.all(J[:, 2 : 2 + n_core] == 0.0)
+
+
+def test_table_halo_takes_any_node_values_and_never_overshoots_them():
+    # A core that is not monotone (a dip and a bump): the profile passes through every node, stays positive, and between two nodes lies between them.
+    pid = PROFILE_FORMS.index("table_halo")
+    nodes = np.array([0.0, 1.0, 1.5, 2.0, 2.5, 3.0])
+    u = np.array([0.0, -0.3, 0.2, -1.0, -4.0, -6.0])
+    src = _halo_source((np.log(1e-3), 1.8) + tuple(u[1:]), nodes)
+    halo = lambda a: 1e-3 * (np.maximum(a, 3.0) / 4.0) ** -1.8
+    a = np.linspace(0.0, 3.0, 3001)
+    core = np.asarray(profile_intensity(jnp.asarray(a, dtype=jnp.float32), src.params, pid, src.table_u)) - halo(a)
+    at_nodes = np.asarray(profile_intensity(jnp.asarray(nodes, dtype=jnp.float32), src.params, pid, src.table_u)) - halo(nodes)
+    np.testing.assert_allclose(np.log(at_nodes), u, atol=2e-4)
+    assert np.all(core > 0)
+    for lo, hi, ylo, yhi in zip(nodes[:-1], nodes[1:], u[:-1], u[1:]):
+        sel = (a >= lo) & (a <= hi)
+        lc = np.log(core[sel])
+        assert lc.min() >= min(ylo, yhi) - 1e-3 and lc.max() <= max(ylo, yhi) + 1e-3
+
+
+def test_table_halo_jacobian_matches_finite_differences():
+    # Forward mode in every parameter, finite, and equal to central differences in the halo's two and in core nodes at the edge and on the flat top.
+    pid = PROFILE_FORMS.index("table_halo")
+    src = _halo_source()
+    a = jnp.linspace(0.0, 89.0, 400)
+    f = lambda q: jnp.sum(profile_intensity(a, q, pid, src.table_u) * jnp.sin(jnp.radians(a)))
+    J = np.asarray(jax.jacfwd(f)(src.params))
+    assert np.all(np.isfinite(J))
+    for i, h in ((0, 0.01), (1, 0.01), (5, 0.003), (10, 0.003), (12, 0.003), (15, 0.003)):  # the core's in smaller steps: float32 rounds the sum at 0.01
+        e = jnp.zeros(N_PROFILE_PARAMS).at[i].set(h)
+        fd = float((f(src.params + e) - f(src.params - e)) / (2 * h))
+        np.testing.assert_allclose(J[i], fd, rtol=2e-2, atol=1e-3 * np.abs(J).max())  # the skirt's nodes move little light: rounding there
+    assert np.all(J[2 + len(CORE_NODES) - 1 :] == 0.0)  # the padding
+
+
+def test_table_halo_rays_carry_the_halo_out_to_the_cap():
+    # The contract (unit directions, the cap, the weights summing to the intensity), and past the core each bin's share of the flux against the profile's.
+    src = _halo_source()
+    d, o, w = src(1_000_000, jax.random.PRNGKey(4))
+    np.testing.assert_allclose(np.linalg.norm(d, axis=1), 1.0, atol=1e-5)
+    np.testing.assert_allclose(float(jnp.sum(w)), float(src.intensity), rtol=1e-5)
+    assert _angles(d).max() <= 90.0 + 1e-3
+    edges = np.geomspace(5.0, 90.0, 8)
+    h, _ = np.histogram(_angles(d), edges, weights=np.asarray(w))
+    expect = []
+    for lo, hi in zip(edges[:-1], edges[1:]):
+        al = np.linspace(lo, hi, 4001)
+        mid = jnp.asarray(0.5 * (al[1:] + al[:-1]))
+        v = np.asarray(profile_intensity(mid, src.params, src.profile_id, src.table_u))
+        expect.append(np.sum(v * -np.diff(np.cos(np.radians(al)))))
+    np.testing.assert_allclose(h / h.sum(), np.array(expect) / np.sum(expect), rtol=0.15)
+
+
+def test_table_halo_stacks_with_the_other_table_forms():
+    _, l = _table_on(NODES_WIDE, 40.0)
+    other = differentiable_profile_source(POSITION, DIRECTION, l, 90.0, profile="table_cubic", nodes_deg=NODES_WIDE)
+    stacked = jax.tree_util.tree_map(lambda *xs: jnp.stack(xs), _halo_source(), other)
+    assert stacked.table_u.shape == (2, N_PROFILE_PARAMS + 1)
+
+
+def test_table_halo_is_checked():
+    params = _table_halo_of()[0]
+    with pytest.raises(ValueError):  # no nodes
+        differentiable_profile_source(POSITION, DIRECTION, params, 90.0, profile="table_halo")
+    with pytest.raises(ValueError):  # one u short
+        _halo_source(params[:-1])
+    for bad in ([1.0, 2.0, 3.0], [0.0, 3.0, 2.0], [0.0, 45.0, 95.0], [0.0]):
+        with pytest.raises(ValueError):
+            differentiable_profile_source(POSITION, DIRECTION, (0.0, 1.0) + (0.0,) * (len(bad) - 1), 90.0,
+                                          profile="table_halo", nodes_deg=bad)
