@@ -1,9 +1,9 @@
 {
   "material": "water",
   "detector_type": "cylinder",
-  "_comment_pmt": "sensor_shape hk50cm = the HK 50 cm Box&Line, WCSim's BoxandLine20inchHQE: a cap of aperture 0.254 m (the npz's sensor_radius) and height 0.18 m, the cap of a 0.269211 m sphere centred 0.089211 m behind the wall, as WCSim builds it (lucid/propagation/hk_pmt_geometry.py).",
+  "_comment_pmt": "sensor_shape hk50cm = the HK 50 cm Box&Line, WCSim's BoxandLine20inchHQE: a cap of aperture 0.254 m (the npz's sensor_radius) and height 0.18 m, the cap of a 0.269211 m sphere centred 0.089211 m behind the wall, as WCSim builds it (lucid/propagation/hk_pmt_geometry.py). hk_wcsim_geometry.npz (scripts/make_hk_wcsim_geometry.py) holds the aperture centres, WCSim's written positions (the glass sphere's centres, hk_geometry.npz) moved 0.089211 m along each PMT's axis, and the wall at the aperture plane (radius 32.340380 m, half-height 32.875500 m).",
   "geometry_definitions": {
-    "npz_file_path": "hk_geometry.npz",
+    "npz_file_path": "hk_wcsim_geometry.npz",
     "sensor_shape": "hk50cm"
   }
 }
