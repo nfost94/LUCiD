@@ -267,3 +267,21 @@ def test_removing_the_bin_spread_takes_one_bins_variance_and_keeps_the_sum_and_t
         assert abs(variance(q) - s**2) < 1e-4, (variance(q), s**2)
         assert abs(q.sum() - 1.0) < 1e-6 and abs((q * x).sum() - 0.3) < 1e-6
         assert q.min() >= 0.0
+
+
+@pytest.mark.parametrize("bin_ns", [0.5, 0.1])
+def test_kernel_sum_is_the_discriminator_at_any_bin(bin_ns):
+    """A 1-PE window's kernel sums to the discriminator's efficiency whatever the bin, also at one TDC step (0.1 ns),
+    where every digit's time sits on a bin edge: binned by float edges, rounding put them in either bin (a comb the
+    bin-spread removal then inflated by ~6%)."""
+    from lucid.simulation.digitizer import apply_readout_resolution, discriminator_efficiency
+
+    rng = np.random.default_rng(3)
+    pe, _ = apply_readout_resolution(np.ones(400_000), np.full(400_000, 100.0), MODEL, rng)
+    eff = float(discriminator_efficiency(pe, MODEL).mean())
+    k = digit_response_kernels(MODEL, bin_ns, 1, n_draws=400_000)
+    row = np.asarray(k.time[0])
+    assert abs(row.sum() - eff) < 5e-3, (row.sum(), eff)
+    lit = row > 0.05 * row.max()
+    span = np.flatnonzero(lit)
+    assert np.all(row[span[0]:span[-1] + 1] > 0.0)                 # no empty bins inside the kernel's body: no comb

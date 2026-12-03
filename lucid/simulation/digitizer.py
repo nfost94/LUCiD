@@ -656,9 +656,7 @@ def digit_response_kernels(
     rng = np.random.default_rng(seed)
     centre = int(round(-t_lo_ns / bin_ns))
     n_bins = centre + int(round(t_hi_ns / bin_ns)) + 1
-    edges = (
-        np.arange(n_bins + 1) - centre
-    ) * bin_ns  # bin `centre` is [0, bin_ns): the bin the first PE is in
+    # bin j is [(j - centre) bin_ns, (j - centre + 1) bin_ns): bin `centre` is [0, bin_ns), the bin the first PE is in
     dither = float(
         model.get("tdc_ns", 0.0)
     )  # one step of the TDC: the phase of a continuous PE time on its grid
@@ -670,6 +668,17 @@ def digit_response_kernels(
     # readout: the TDC then acts on positive times, as in the digitiser. Drawn about 0, an early digit's negative
     # time was truncated toward zero, later, and up a bin when within a step below an edge.
     offset = (n_bins + centre) * bin_ns
+    # A digit on the TDC grid sits exactly on a bin edge whenever its step is a multiple of the bin's steps (every
+    # digit when the bin is one step), so float edges put it in either bin by rounding: with the bin a whole number of
+    # TDC steps the bin is taken from the digit's integer step instead, exactly as the digitiser's time falls in it.
+    per = round(bin_ns / dither) if dither > 0.0 else 0
+    on_grid = per > 0 and abs(bin_ns / dither - per) < 1e-9
+
+    def bin_of(t):
+        if on_grid:
+            return np.floor_divide(np.rint(t / dither).astype(np.int64), per) + centre
+        return np.floor(t / bin_ns).astype(np.int64) + centre
+
     time_k = np.zeros((n_max, n_bins))
     charge_time_k = np.zeros((n_max, n_bins))
     charge_pmf = np.zeros((n_max, n_levels))
@@ -683,8 +692,10 @@ def digit_response_kernels(
             t = t - offset
             keep = discriminator_efficiency(pe, model)
             q = np.asarray(apply_charge_precision(pe, model), dtype=np.float64)
-            time_k[m - 1] += np.histogram(t, bins=edges, weights=keep)[0]
-            charge_time_k[m - 1] += np.histogram(t, bins=edges, weights=keep * q)[0]
+            j = bin_of(t)
+            inside = (j >= 0) & (j < n_bins)
+            time_k[m - 1] += np.bincount(j[inside], weights=keep[inside], minlength=n_bins)
+            charge_time_k[m - 1] += np.bincount(j[inside], weights=(keep * q)[inside], minlength=n_bins)
             level = np.minimum(np.rint(q / step).astype(np.int64), n_levels - 1)
             charge_pmf[m - 1] += np.bincount(level, weights=keep, minlength=n_levels)
             done += k
