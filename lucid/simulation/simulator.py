@@ -17,6 +17,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from lucid.detector_params import DetectorParams, load_physics_config
+from lucid.propagation.shared import draw_one_candidate
 from lucid.simulation.hits import bind_hits
 from lucid.simulation.photon_step import (
     make_photon_iteration_update_factors_safe,
@@ -126,6 +127,8 @@ class _Transport:
     pmt_detection: Optional[TabulatedPmtDetectionResponse] = None
     independent_detection: bool = False
     sampled_independent_detection: bool = False
+    # transport='sampled': one candidate sensor per photon (_common_propagation).
+    sampled: bool = False
 
 
 @dataclass(frozen=True, eq=False)
@@ -641,6 +644,11 @@ def _common_propagation(
 
         key, subkey = jax.random.split(key)
         rng_keys = jax.random.split(subkey, n_rays)
+
+        if t.sampled:
+            # A sampled photon deposits on one candidate sensor, drawn from the candidates' P(hit
+            # s_i) (draw_one_candidate). fold_in leaves every other key of the step as it was.
+            depositions = draw_one_candidate(depositions, jax.random.fold_in(subkey, 1))
 
         # The tabulated PMT detection A(theta), per candidate deposit, at the local incidence on
         # the PMT's curved surface: the propagator's sensor normals are outward, as is a ray
@@ -1428,6 +1436,7 @@ def setup_event_simulator(
         pmt_detection=pmt_detection,
         independent_detection=independent_detection,
         sampled_independent_detection=independent_detection and transport == "sampled",
+        sampled=transport == "sampled",
     )
     forward = _Forward(
         propagate=jax.jit(partial(_common_propagation, transport), static_argnames=("n_rays",)),

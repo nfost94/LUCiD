@@ -71,6 +71,22 @@ def first_hit_survival(weights, times):
     return p * jnp.exp(log_survive)
 
 
+def draw_one_candidate(weights, key):
+    """One sampled photon's deposit: candidate i with probability ``weights[i]``, none with the rest.
+
+    ``weights`` (C, N) are :func:`first_hit_survival`'s P(hit s_i), summing to at most 1 over C.
+    Returns (C, N) of 0 and 1, at most one 1 per photon, equal to ``weights`` in expectation.
+
+    The sampled hits read a deposit's weight only as present or absent. Passed the capped weights,
+    every candidate behind a hard first hit (weight ~1e-6, from the clip at 1 - 1e-6) would be a
+    full detection candidate: a photon deposited on one sensor and not detected there could be
+    detected on the next cap its line crosses.
+    """
+    u = jax.random.uniform(key, weights.shape[1:])
+    upper = jnp.cumsum(weights, axis=0)
+    return ((u[None] >= upper - weights) & (u[None] < upper)).astype(weights.dtype)
+
+
 def max_assignments_per_cell(assignments_geometric, detector, grid):
     """The most sensors the geometric map assigns to any one grid cell (numpy, build time).
 

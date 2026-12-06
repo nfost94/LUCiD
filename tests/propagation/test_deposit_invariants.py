@@ -9,11 +9,12 @@ each checks its population is non-empty so a geometry change cannot make it pass
 
 import os
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from lucid.propagation.shared import first_hit_survival
+from lucid.propagation.shared import draw_one_candidate, first_hit_survival
 from tests.helpers.paths import REPO
 
 ROOT = str(REPO)
@@ -64,6 +65,28 @@ def test_cap_holds_on_random_inputs_including_ties():
     t = rng.integers(0, 4, (C, N)).astype(np.float32)  # coarse times: ties everywhere
     tot = np.asarray(first_hit_survival(jnp.asarray(w), jnp.asarray(t))).sum(0)
     assert tot.max() <= 1.0 + 1e-5, tot.max()
+
+
+def test_one_candidate_drawn_per_sampled_photon():
+    """draw_one_candidate: at most one deposit per photon, each candidate at its probability, and
+    a hard first hit's followers (weight ~1e-6 after the cap) essentially never drawn."""
+    rng = np.random.default_rng(4)
+    C, N = 6, 200000
+    w = rng.uniform(0, 1, (C, N)).astype(np.float32)
+    t = rng.uniform(0, 1, (C, N)).astype(np.float32)
+    p = first_hit_survival(jnp.asarray(w), jnp.asarray(t))
+    d = np.asarray(draw_one_candidate(p, jax.random.PRNGKey(0)))
+    assert set(np.unique(d)) <= {0.0, 1.0}
+    assert d.sum(0).max() <= 1
+    # each candidate's frequency against its mean probability, to 5 binomial sigma
+    pm = np.asarray(p).mean(1)
+    np.testing.assert_allclose(d.mean(1), pm, atol=5 * np.sqrt(pm * (1 - pm) / N).max())
+    # the hard step: the first candidate always hit, the ones behind it at ~1e-6
+    hard = np.ones((3, N), np.float32)
+    times = np.broadcast_to(np.arange(3, dtype=np.float32)[:, None], (3, N))
+    p = first_hit_survival(jnp.asarray(hard), jnp.asarray(times))
+    d = np.asarray(draw_one_candidate(p, jax.random.PRNGKey(1)))
+    assert d[0].sum() >= N - 2 and d[1:].sum() <= 2
 
 
 # ---- through the real propagator ----------------------------------------------------------------
