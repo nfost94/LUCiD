@@ -885,7 +885,9 @@ def digit_windows(rate, n_pe, window_bins, dead_bins):
 def digit_expectation(
     rate, time_kernel, charge_time_kernel, charge_pmf, centre, window_bins, dead_bins
 ):
-    """The expected digits of a PMT from its expected PE rate: the analytic form of the digitiser, differentiable in the rate.
+    """The expected digits of a PMT from its expected PE rate, differentiable in the rate. Nothing in it is sampled (the kernels are computed, ``digitizer.digit_response_kernels``);
+    its approximations: the opening bin's extra PEs taken as Poisson, windows of more PEs than the kernels hold given the last kernel, the PEs placed at their bins' centres with the
+    kernels' bin spread removed to second order, the PE rate binned.
 
     ``rate`` ``(n_sensors, n_bins)`` is the expected number of PEs per bin per pulse, dark included, at the times the digitiser's windowing sees them (not smeared by a transit-time spread the
     digitiser's own jitter already is). Each sensor's PEs are independent Poisson counts per bin, as in :func:`first_hit_density`. The digitiser (``digitizer.digitize_event`` and the readout after it) opens a

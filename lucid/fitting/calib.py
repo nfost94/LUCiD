@@ -542,17 +542,13 @@ class PulseResponse:
     than the integration window (see the digitizer's pulsed-source functions).
     """
 
-    def __init__(
-        self, model, n_pulses, pulse_scale, dark_mu=0.0, x_max=300.0, n_grid=600, rng=None
-    ):
+    def __init__(self, model, n_pulses, pulse_scale, dark_mu=0.0, x_max=300.0, n_grid=600):
         import numpy as np
 
         from lucid.simulation.digitizer import pulse_charge_response
 
         grid = np.geomspace(1e-6, float(x_max), int(n_grid))
-        mean, _, _ = pulse_charge_response(
-            model, np.concatenate([[0.0], grid]), dark_mu=dark_mu, rng=rng
-        )
+        mean, _, _ = pulse_charge_response(model, np.concatenate([[0.0], grid]), dark_mu=dark_mu)
         self.model = model
         self.n_pulses = int(n_pulses)
         self.dark_mu = float(dark_mu)
