@@ -832,8 +832,7 @@ def apply_time_response(rate, kernel, centre):
 def _window_weights(rate, n_pe, window_bins, dead_bins):
     """The expected windows by number of PEs, at each bin where one opens: ``(n_sensors, n_pe, n_bins)``, from ``rate`` ``(n_sensors, n_bins)`` (already floored above zero).
 
-    The window openings and the Poisson number of other PEs in the window (see :func:`digit_expectation`), which depend on the rate alone: the digitiser enters only afterwards, through its kernels."""
-    from jax.scipy.special import gammainc, gammaln
+    The window openings and the number of other PEs in the window (see :func:`digit_expectation`), which depend on the rate alone: the digitiser enters only afterwards, through its kernels."""
 
     n_bins = rate.shape[-1]
     reach = window_bins + dead_bins
@@ -853,23 +852,46 @@ def _window_weights(rate, n_pe, window_bins, dead_bins):
         log_a = log_a.at[:, lo:hi].add(jax.nn.softplus(past[:, lo - reach - 1 : hi - reach - 1]))
     openings = jnp.exp(log_a)
 
-    # The other PEs in the window.
+    # The other PEs in the window: the opening bin's beyond its first, and the next window_bins bins'.
     cum_ahead = jnp.concatenate([cum, jnp.repeat(cum[:, -1:], window_bins, axis=-1)], axis=-1)[
         :, window_bins : window_bins + n_bins
     ]
-    small = rate < 1e-3
-    safe = jnp.where(small, 1.0, rate)
-    same_bin = jnp.where(small, 0.5 * rate + rate**2 / 12.0, safe / -jnp.expm1(-safe) - 1.0)
-    mu = jnp.maximum(cum_ahead - cum + same_bin, 1e-30)
-    n = jnp.arange(n_pe, dtype=rate.dtype).reshape(1, -1, 1)
-    p = jnp.exp(n * jnp.log(mu[:, None, :]) - mu[:, None, :] - gammaln(n + 1.0))
-    if n_pe > 1:
-        p = p.at[:, -1, :].set(
-            gammainc(float(n_pe - 1), mu)
-        )  # P(at least n_pe - 1 others): the last kernel takes the weight beyond it
-    else:
-        p = jnp.ones_like(p)
-    return openings[:, None, :] * p
+    return openings[:, None, :] * _others_in_window(rate, cum_ahead - cum, n_pe)
+
+
+def _others_in_window(r, lam, n_pe):
+    """``(n_sensors, n_pe, n_bins)``: the probability that a window opening at a bin holds n other PEs (row n; the last row ``n_pe - 1`` or more), ``r`` the bin's rate and
+    ``lam`` the rate in the window's later bins.
+
+    The opening bin holds ``Z`` PEs given ``Z >= 1``, the later bins ``Y ~ Poisson(lam)``, so the others are ``Z - 1 + Y``:
+    ``P(n) = [Pois(n + 1; r + lam) - e^-r Pois(n + 1; lam)] / (1 - e^-r)``, in logs as ``e^-(r + lam) (r + lam)^(n+1) (1 - (1 + r / lam)^-(n+1)) / ((n + 1)! (1 - e^-r))``.
+    The last row, ``P(at least N)`` with ``N = n_pe - 1``, as a sum of positive terms (no difference of nearly equal numbers at a dark bin's rate):
+    ``sum_{k < N} q_k P(Y >= N - k) + P(Z >= N + 1) / (1 - e^-r)``, ``q_k = P(Z = k + 1) / (1 - e^-r)``."""
+    from jax.scipy.special import gammainc, gammaln
+
+    lam = jnp.maximum(lam, 1e-30)[:, None, :]
+    r = r[:, None, :]
+    tot = r + lam
+    log_norm = jnp.log(-jnp.expm1(-r))  # log P(Z >= 1)
+    if n_pe == 1:
+        return jnp.ones_like(tot)
+    k1 = jnp.arange(1, n_pe, dtype=r.dtype).reshape(1, -1, 1)  # n + 1, for n = 0 ... N - 1
+    # log(1 - (1 + x)^-k1), x = r / lam: below k1 x = 1e-4 (a dark bin beside bright light, where x reaches 1e-33
+    # and the exact form underflows to log 0) its series k1 x (1 - (k1 + 1) x / 2), relative error ~(k1 x)^2 / 6
+    log_x = jnp.log(r) - jnp.log(lam)    # not r / lam: its derivative takes lam^2, which underflows at 1e-30
+    x = jnp.exp(log_x)
+    small = k1 * x < 1e-4
+    xs = jnp.where(small, 1.0, x)
+    log_frac = jnp.where(
+        small,
+        jnp.log(k1) + log_x + jnp.log1p(-0.5 * (k1 + 1.0) * jnp.where(small, x, 0.0)),
+        jnp.log(-jnp.expm1(-k1 * jnp.log1p(xs))),
+    )
+    rows = jnp.exp(-tot + k1 * jnp.log(tot) + log_frac - gammaln(k1 + 1.0) - log_norm)
+    q = jnp.exp(k1 * jnp.log(r) - r - gammaln(k1 + 1.0) - log_norm)  # P(Z - 1 = k | Z >= 1), k = k1 - 1
+    N = n_pe - 1
+    tail = (q * gammainc(N - (k1 - 1.0), lam)).sum(1, keepdims=True) + gammainc(float(N + 1), r) / -jnp.expm1(-r)
+    return jnp.concatenate([rows, tail], axis=1)
 
 
 @partial(jax.jit, static_argnames=("n_pe", "window_bins", "dead_bins"))
@@ -886,17 +908,17 @@ def digit_expectation(
     rate, time_kernel, charge_time_kernel, charge_pmf, centre, window_bins, dead_bins
 ):
     """The expected digits of a PMT from its expected PE rate, differentiable in the rate. Nothing in it is sampled (the kernels are computed, ``digitizer.digit_response_kernels``);
-    its approximations: the opening bin's extra PEs taken as Poisson, windows of more PEs than the kernels hold given the last kernel, the PEs placed at their bins' centres with the
-    kernels' bin spread removed to second order, the PE rate binned.
+    its approximations: windows of more PEs than the kernels hold given the last kernel, the PEs placed at their bins' centres with the kernels' bin spread removed to second
+    order, the PE rate binned (a window spans whole bins from its opening bin).
 
     ``rate`` ``(n_sensors, n_bins)`` is the expected number of PEs per bin per pulse, dark included, at the times the digitiser's windowing sees them (not smeared by a transit-time spread the
     digitiser's own jitter already is). Each sensor's PEs are independent Poisson counts per bin, as in :func:`first_hit_density`. The digitiser (``digitizer.digitize_event`` and the readout after it) opens a
     window of ``window_bins`` at a PE, sums the charge of the PEs in it into one digit timed at the opening PE, and ignores the PEs of the next ``dead_bins``; the next PE opens the next window.
 
     A window opens in bin t with probability ``A(t) = g(t) (1 + sum_{a < t - L} A(a) exp(R(a + L)))``, ``g`` the first-hit density, ``R`` the cumulative rate and ``L = window_bins + dead_bins``: the first PE
-    ever, or the first PE after the dead time of the window before it. The PEs in the window besides the opening one are Poisson with mean ``mu(t)``: the rate in the next ``window_bins`` bins, plus the mean
-    number of extra PEs in the opening bin (given at least one, ``r / (1 - exp(-r)) - 1``; their shape is taken as Poisson). The digit of a window of m PEs is ``digitizer.digit_response_kernels``, whose
-    time, charge-weighted time and charge arrays are mixed over the Poisson number of PEs, the last kernel taking all the weight beyond it. The digit's time and charge are correlated through the windows' opening
+    ever, or the first PE after the dead time of the window before it. The PEs in the window besides the opening one are the opening bin's beyond its first (Poisson given at least one) and the
+    next ``window_bins`` bins' (Poisson), their sum's law in closed form (:func:`_others_in_window`). The digit of a window of m PEs is ``digitizer.digit_response_kernels``, whose
+    time, charge-weighted time and charge arrays are mixed over the number of PEs, the last kernel taking all the weight beyond it. The digit's time and charge are correlated through the windows' opening
     times, and dark PEs are in the rate: a dark PE can open the window, join it, or veto what follows.
 
     Returns, per sensor and pulse: ``digits`` ``(n_sensors, n_bins)``, the expected number of digits at each time; ``charge`` ``(n_sensors, n_bins)``, their expected recorded charge (so the mean charge of the
