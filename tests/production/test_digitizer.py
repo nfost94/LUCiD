@@ -581,6 +581,82 @@ def test_sensor_gain_is_the_scaled_spe(g):
     model = resolve_model_config("hk_wcsim")
     sd = _one_pe_digits(n, model, _rng(), sensor_gain=np.full(n, g))
     spe = dict(model["spe"], **{k: g * model["spe"][k] for k in ("mu", "sig", "tau")})
-    p_fire, mean, _ = digit_charge_moments(dict(model, spe=spe), 1, 400_000, np.random.default_rng(5))
+    p_fire, mean, _ = digit_charge_moments(dict(model, spe=spe), 1)
     assert abs(len(sd["PE"]) / n - p_fire[1]) < 4 * np.sqrt(p_fire[1] * (1 - p_fire[1]) / n)
     assert abs(sd["PE"].sum() / n - mean[1]) < 0.015
+
+
+# ---- the digit's charge moments, computed -------------------------------------------------------
+
+
+def _hk_gain(g):
+    model = resolve_model_config({"model": "hk_wcsim", "pe_precision": 0.3})
+    return dict(model, spe=dict(model["spe"], **{k: g * model["spe"][k] for k in ("mu", "sig", "tau")}))
+
+
+def test_charge_moments_without_a_readout_are_the_spe_sums_moments():
+    """No discriminator and no charge step: p_fire 1, the mean and second moment of max(X, 0) / fit_mean, X the SPE
+    sum. One PE: the clip at 0 in closed form; six: what lies below 0 moves the mean by about 2e-12."""
+    from scipy.stats import norm
+
+    from lucid.simulation.digitizer import digit_charge_moments
+
+    model = resolve_model_config({"model": "hk_wcsim", "pe_precision": 0.0, "threshold_curve": None,
+                                  "threshold_pe": 0.0})
+    w, mu, sig, tau, fm = (model["spe"][k] for k in ("w", "mu", "sig", "tau", "fit_mean"))
+    p, c, s = digit_charge_moments(model, 6)
+    n = np.arange(7.0)
+    ex = n * ((1 - w) * mu + w * tau)
+    ex2 = n * ((1 - w) * (sig**2 + mu**2) + 2 * w * tau**2) - n * ((1 - w) * mu + w * tau) ** 2 + ex**2
+    np.testing.assert_allclose(p[1:], 1.0, rtol=1e-14)
+    clip1 = (1 - w) * (sig * norm.pdf(mu / sig) - mu * norm.cdf(-mu / sig))  # -E[X 1(X < 0)], one PE
+    np.testing.assert_allclose(c[1], (ex[1] + clip1) / fm, rtol=1e-12)
+    np.testing.assert_allclose(c[6], ex[6] / fm, rtol=1e-11)
+    np.testing.assert_allclose(s[6], ex2[6] / fm**2, rtol=1e-11)
+
+
+@pytest.mark.parametrize("g", [np.exp(-0.45), 1.0, np.exp(0.45)])
+def test_the_charge_steps_closed_form_is_the_sum_over_the_steps(g, monkeypatch):
+    """Above the S-curve the step's staircase under each Normal is summed in closed form; summing it step by step
+    gives the same, at the gain table's ends too (where the Normal is narrowest against the step)."""
+    import lucid.simulation.digitizer as dg
+
+    model = _hk_gain(g)
+    closed = dg.digit_charge_moments(model, 12)
+    expect = dg._SpeSum.expect
+    monkeypatch.setattr(dg._SpeSum, "expect", lambda self, a, b, coef, high=None: expect(self, a, b, coef, None))
+    steps = dg.digit_charge_moments(model, 12)
+    for x, y in zip(closed, steps):
+        np.testing.assert_allclose(x[1:], y[1:], rtol=1e-13)
+
+
+def test_charge_moments_do_not_depend_on_the_quadrature(monkeypatch):
+    """Fewer Gauss-Laguerre nodes and a shorter reach give the same moments to double precision."""
+    import lucid.simulation.digitizer as dg
+
+    model = _hk_gain(1.0)
+    ref = dg.digit_charge_moments(model, 20)
+    monkeypatch.setattr(dg, "_SPE_TAIL_NODES", 120)
+    monkeypatch.setattr(dg, "_SPE_REACH", 30.0)
+    for x, y in zip(dg.digit_charge_moments(model, 20), ref):
+        np.testing.assert_allclose(x[1:], y[1:], rtol=1e-12)
+
+
+@pytest.mark.parametrize("n", [1, 2, 5])
+def test_charge_moments_match_the_sampled_readout(n):
+    """The computed moments against the digitiser's own sampled readout (SPE sum, S-curve, 0.3 PE step), 4e6
+    draws: within 5 sigma."""
+    from lucid.simulation.digitizer import (
+        _sample_spe_charge,
+        apply_charge_precision,
+        digit_charge_moments,
+        discriminator_efficiency,
+    )
+
+    model = _hk_gain(1.0)
+    p, c, s = digit_charge_moments(model, n)
+    q = _sample_spe_charge(np.full(4_000_000, float(n)), model["spe"], np.random.default_rng(11))
+    e = discriminator_efficiency(q, model)
+    r = np.asarray(apply_charge_precision(q, model), dtype=np.float64)
+    for want, x in ((p[n], e), (c[n], e * r), (s[n], e * r * r)):
+        assert abs(x.mean() - want) < 5 * x.std() / np.sqrt(x.size), (n, x.mean(), want)

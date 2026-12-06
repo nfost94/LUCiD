@@ -84,10 +84,15 @@ per sensor and runs host-side after the simulation kernel.
 
 from __future__ import annotations
 
+import functools
 from dataclasses import dataclass
 from typing import NamedTuple, Optional, Union
 
 import numpy as np
+from numpy.polynomial import Polynomial
+from numpy.polynomial import polynomial as npp
+from scipy.special import gammainc, gammaincc, gammaln, log_ndtr, ndtr, roots_genlaguerre
+from scipy.stats import poisson
 
 # --- Single-photoelectron (SPE) charge spectra -------------------------------
 # Gaussian+exponential (Bellamy 1994) fits to WCSim's tabulated SPE CDF
@@ -466,15 +471,10 @@ def _sample_time_jitter(
     Q = np.maximum(np.asarray(digit_pe, dtype=np.float64), model.get("jitter_floor_pe", 1e-6))
     tm = model.get("time_model", "none")
     if tm == "sk_gauss":
-        sig = np.maximum(0.58, 0.33 + np.sqrt(10.0 / Q))
+        sig = _sk_gauss_sigma(Q)
         t = t + rng.normal(0.0, sig)
     elif tm == "hk_emg":
-        s = (0.6314, 0.06260, 0.5711, 23.96)  # WCSim sig_param
-        sig_low = s[0] * (np.exp(-s[1] * Q) + s[2])
-        hc0 = 2 * s[0] * s[1] * s[3] * np.sqrt(s[3]) * np.exp(-s[1] * s[3])
-        hc1 = s[0] * ((1 - 2 * s[1] * s[3]) * np.exp(-s[1] * s[3]) + s[2])
-        sig = np.where(Q < s[3], sig_low, hc0 / np.sqrt(Q) + hc1)
-        lam = 0.4113 + 0.07827 * Q  # WCSim lambda_param
+        sig, lam = _hk_emg_sigma_lambda(Q)
         # Optional model keys, for studying the jitter: the defaults are WCSim's.
         mean = float(model.get("emg_mean_ns", -0.2))
         sig_scale = float(model.get("emg_sigma_scale", 1.0))
@@ -488,6 +488,27 @@ def _sample_time_jitter(
     if tdc > 0.0:
         t = (np.trunc if model.get("tdc_truncate", False) else np.round)(t / tdc) * tdc
     return t
+
+
+_HK_EMG_SIG = (0.6314, 0.06260, 0.5711, 23.96)  # WCSim BoxandLine20inchHQE sig_param
+_HK_EMG_LAMBDA = (0.4113, 0.07827)  # WCSim lambda_param
+
+
+def _sk_gauss_sigma(Q):
+    """``sk_gauss``'s jitter width (ns) at the floored digitised charge ``Q``."""
+    return np.maximum(0.58, 0.33 + np.sqrt(10.0 / Q))
+
+
+def _hk_emg_sigma_lambda(Q):
+    """``hk_emg``'s Gaussian width (ns) and tail rate (1/ns) at the floored digitised charge ``Q``, before the
+    model's ``emg_sigma_scale`` and ``emg_tail_scale``."""
+    s = _HK_EMG_SIG
+    sig_low = s[0] * (np.exp(-s[1] * Q) + s[2])
+    hc0 = 2 * s[0] * s[1] * s[3] * np.sqrt(s[3]) * np.exp(-s[1] * s[3])
+    hc1 = s[0] * ((1 - 2 * s[1] * s[3]) * np.exp(-s[1] * s[3]) + s[2])
+    sig = np.where(Q < s[3], sig_low, hc0 / np.sqrt(Q) + hc1)
+    lam = _HK_EMG_LAMBDA[0] + _HK_EMG_LAMBDA[1] * Q
+    return sig, lam
 
 
 def discriminator_efficiency(pe_reco: np.ndarray, model: dict) -> np.ndarray:
@@ -584,31 +605,22 @@ def single_pe_time_response(
     bin_ns: float,
     t_lo_ns: float = -10.0,
     t_hi_ns: float = 60.0,
-    n_draws: int = 10_000_000,
-    seed: int = 0,
-    chunk: int = 2_000_000,
 ):
-    """The digitiser's response to ONE photoelectron arriving at t = 0, on a time grid: ``(kernel, centre)``.
+    """The digitiser's response to ONE photoelectron arriving at t = 0, on a time grid: ``(kernel, centre)``. Computed, not sampled.
 
-    ``kernel[j]`` is the probability that the PE becomes a recorded digit whose time lies within half a bin of ``(j - centre) * bin_ns``: the digit's charge is sampled from the SPE
-    spectrum, its time gets the charge-dependent jitter and the TDC truncation, and the discriminator fires on that charge, the steps :func:`apply_readout_resolution` and
-    :func:`apply_discriminator` take in :func:`digitize_and_decompose`. Sampled with those functions, so the kernel cannot drift from them. Its sum is the discriminator's
-    single-PE efficiency. Convolving an expected waveform with it (``sensor_response.apply_time_response``) gives the waveform of the PEs that become digits, at the
+    ``kernel[j]`` is the probability that the PE becomes a recorded digit whose time lies within half a bin of ``(j - centre) * bin_ns``: its charge from the SPE spectrum, its time the
+    charge-dependent jitter (:func:`_sample_time_jitter`) on that charge and the TDC (truncated toward zero or rounded, at t = 0 with no phase on the grid), the discriminator in
+    expectation on the same charge, the steps :func:`apply_readout_resolution` and :func:`apply_discriminator` take in :func:`digitize_and_decompose`. Its sum is the discriminator's
+    single-PE efficiency (within the span). Convolving an expected waveform with it (``sensor_response.apply_time_response``) gives the waveform of the PEs that become digits, at the
     times the digitiser records them: exact for a digit made of one PE, the low-occupancy case (a digit of several PEs has a larger charge, less jitter and a likelier discriminator).
+    The integral over the charge is Gauss-Legendre quadrature (:func:`_time_kernels`).
     """
-    rng = np.random.default_rng(seed)
     centre = int(round(-t_lo_ns / bin_ns))
     n_bins = centre + int(round(t_hi_ns / bin_ns)) + 1
     edges = (np.arange(n_bins + 1) - centre - 0.5) * bin_ns
-    counts = np.zeros(n_bins)
-    done = 0
-    while done < n_draws:
-        m = min(chunk, n_draws - done)
-        pe, t = apply_readout_resolution(np.ones(m), np.zeros(m), model, rng)
-        keep = apply_discriminator(pe, model, rng)
-        counts += np.histogram(t[keep], bins=edges)[0]
-        done += m
-    return counts / n_draws, centre
+    mode = "trunc" if model.get("tdc_truncate", False) else "round"
+    time_k, _ = _time_kernels(model, 1, _tdc_preimage(edges, float(model.get("tdc_ns", 0.0)), mode), 0.0, 0.0)
+    return time_k[0], centre
 
 
 class DigitKernels(NamedTuple):
@@ -633,86 +645,213 @@ def digit_response_kernels(
     n_max: int,
     t_lo_ns: float = -10.0,
     t_hi_ns: float = 60.0,
-    n_draws: int = 1_000_000,
-    seed: int = 0,
-    chunk: int = 1_000_000,
 ) -> DigitKernels:
-    """The digitiser's response to a window holding m photoelectrons, for m = 1 ... ``n_max``: where its digit lands in time and what charge it records.
+    """The digitiser's response to a window holding m photoelectrons, for m = 1 ... ``n_max``: where its digit lands in time and what charge it records. Computed, not sampled.
 
-    The digit of a window of m PEs is the window's first PE, delayed by the charge-dependent jitter of the SPE sum of m draws, kept with the discriminator's probability for that charge, and recorded
-    with the charge step applied. The kernels are sampled with the digitiser's own functions (:func:`apply_readout_resolution`, :func:`discriminator_efficiency`,
-    :func:`apply_charge_precision`), so they cannot drift from them; the discriminator is taken in expectation rather than drawn. They depend on the digitiser model only, not on any fitted parameter:
-    sample them once and hold them as constants (``hits.digit_expectation`` mixes them over the number of PEs in each window).
+    The digit of a window of m PEs is the window's first PE, delayed by the charge-dependent jitter (:func:`_sample_time_jitter`) of the SPE sum of m PEs, kept with the discriminator's
+    probability for that charge (:func:`discriminator_efficiency`), and recorded with the charge step applied (:func:`apply_charge_precision`): the steps of :func:`apply_readout_resolution`,
+    with the discriminator in expectation. They depend on the digitiser model only, not on any fitted parameter (``hits.digit_expectation`` mixes them over the number of PEs in each window).
 
     The time grid runs from ``t_lo_ns`` to ``t_hi_ns`` after the first PE's bin, in bins of ``bin_ns``; a digit outside it is lost. The first PE sits at the centre of its bin, which starts at a multiple of ``bin_ns`` on the
     absolute time axis, with its phase on the TDC grid uniform over one step. The TDC acts on the absolute grid at positive times, as in the digitiser (truncating, for the *_wcsim presets, as WCSim does), so with ``bin_ns`` a multiple of the TDC step a bin's edges sit on the grid and a
-    digit stays in its time's bin but is recorded up to a step early (half a step on average): an effective advance that a PE placed at one phase of the grid misses. The charge grid is the model's charge step (``pe_precision``; 0.1 PE when
-    the model has none) up to the largest charge ``n_max`` PEs can reach; any charge above it is put on the last level. ``n_draws`` windows are drawn for each m.
+    digit stays in its time's bin but is recorded up to a step early (half a step on average). The charge grid is the model's charge step (``pe_precision``; 0.1 PE, rounded to, when
+    the model has none) up to the largest charge ``n_max`` PEs can reach; any charge above it is put on the last level.
+
+    How each is computed: ``charge_pmf`` exactly, as :func:`digit_charge_moments` (the efficiency a polynomial in the raw charge on each charge level's piece, the SPE sum's partial moments).
+    ``time`` and ``charge_time`` integrate, over the raw charge, the SPE sum's density times the efficiency (times the recorded charge) times the probability of each time bin given the
+    charge: that probability is closed form (the jitter's Normal or exponentially-modified Normal CDF, averaged over the uniform TDC phase through its antiderivative, the TDC
+    taken as the preimage of each bin); the integral over the charge is Gauss-Legendre quadrature (:func:`_time_kernels`), because the jitter's width and tail move continuously with the charge.
 
     A binned rate does not say where in its bin a PE arrived, and a PE put at the bin's centre adds a uniform spread of one bin to the continuous arrival times, a variance ``bin_ns ** 2 / 12`` (Sheppard's correction):
     digits computed from the binned rate are too broad by it, which shows as a deficit just before a sharp rise and an excess just after it, of a fraction of a percent of the cells at a 0.5 ns bin. The time kernels (``time``,
-    ``charge_time``) are therefore deconvolved by that spread, to second order, by :func:`_remove_bin_spread`; their sums are unchanged. (Spreading the PE uniformly over its bin instead would add a second such variance.)
+    ``charge_time``) are therefore deconvolved by that spread, to second order (an approximation), by :func:`_remove_bin_spread`; their sums are unchanged. (Spreading the PE uniformly over its bin instead would add a second such variance.)
     """
-    rng = np.random.default_rng(seed)
+    if model.get("charge_model") != "spe":
+        raise ValueError(f"digitizer model {model.get('model')!r} has no SPE charge response")
     centre = int(round(-t_lo_ns / bin_ns))
     n_bins = centre + int(round(t_hi_ns / bin_ns)) + 1
-    # bin j is [(j - centre) bin_ns, (j - centre + 1) bin_ns): bin `centre` is [0, bin_ns), the bin the first PE is in
-    dither = float(
-        model.get("tdc_ns", 0.0)
-    )  # one step of the TDC: the phase of a continuous PE time on its grid
+    # bin j is [(j - centre) bin_ns, (j - centre + 1) bin_ns) of the recorded time after the first PE's bin's start; the first PE at
+    # its bin's centre, its phase on the TDC grid uniform over one step, the TDC on positive (absolute) times: floor
+    tdc = float(model.get("tdc_ns", 0.0))
+    mode = "floor" if model.get("tdc_truncate", False) else "round"
+    edges = _tdc_preimage((np.arange(n_bins + 1) - centre) * bin_ns, tdc, mode)
+    time_k, charge_time_k = _time_kernels(model, n_max, edges, 0.5 * bin_ns, 0.5 * tdc)
+    pmf, levels, step = _charge_level_pmf(model, n_max)
+    return DigitKernels(_remove_bin_spread(time_k), _remove_bin_spread(charge_time_k), pmf, centre, levels, step)
+
+
+_KERNEL_PIECE = 0.1  # widest piece of the raw charge (PE x fit_mean) in the time kernels' Gauss-Legendre quadrature
+_KERNEL_NODES = 8  # Gauss-Legendre nodes per piece
+_DENSITY_REACH = 12.0  # a Normal's density is taken within this many standard deviations (e^-72 beyond)
+
+
+def _tdc_preimage(edges, tdc, mode):
+    """The bin edges of a recorded time mapped back to the time before the TDC: the recorded time lies in ``[a, b)``
+    when the time did in ``[preimage(a), preimage(b))``. ``mode``: 'floor' (truncation of a positive time), 'trunc'
+    (toward zero, either sign), 'round' (to the nearest step); ``tdc`` 0: no TDC. An edge within 1e-9 steps of the
+    grid is taken on it (the digitiser bins a time on the grid by its integer step)."""
+    edges = np.asarray(edges, dtype=np.float64)
+    if tdc <= 0.0:
+        return edges
+    k = edges / tdc
+    K = np.where(np.abs(k - np.rint(k)) < 1e-9, np.rint(k), np.ceil(k))  # the first step recorded at or above the edge
+    if mode == "floor":
+        return K * tdc
+    if mode == "round":
+        return (K - 0.5) * tdc
+    if mode == "trunc":  # step K's cell: [K, K + 1) above 0, (K - 1, K] below, (-1, 1) at 0
+        return np.where(K >= 1, K, K - 1) * tdc
+    raise ValueError(f"unknown TDC mode {mode!r}")
+
+
+def _jitter_params(Q, model):
+    """``(mean, sd, tail_mean)`` (ns) of the time jitter at the floored digitised charge ``Q``: a Normal plus an
+    exponential of that mean (0: none), as :func:`_sample_time_jitter` draws it; sd 0 for no jitter."""
+    Q = np.asarray(Q, dtype=np.float64)
+    zero = np.zeros_like(Q)
+    tm = model.get("time_model", "none")
+    if tm == "sk_gauss":
+        return zero, _sk_gauss_sigma(Q), zero
+    if tm == "hk_emg":
+        sig, lam = _hk_emg_sigma_lambda(Q)
+        sd = sig * float(model.get("emg_sigma_scale", 1.0))
+        if not np.all(sd > 0.0):
+            raise ValueError("hk_emg with emg_sigma_scale 0 has no Gaussian: not computed")
+        return zero + float(model.get("emg_mean_ns", -0.2)), sd, float(model.get("emg_tail_scale", 1.0)) / lam
+    return zero, zero, zero
+
+
+def _jitter_partials(y, m, s, T):
+    """``(G, Gc)``: ``E[(y - J)+]`` and ``E[(J - y)+]`` for ``J = Normal(m, s) + Exp(mean T)`` (``T`` 0: no tail).
+    The exponentially-modified Normal's CDF is ``Phi(z) - R``, ``R = exp(-(y - m) / T + s^2 / 2T^2) Phi(z - s / T)``,
+    ``R`` its density times ``T``, so its antiderivative is the Normal's less ``T`` times the CDF."""
+    z = (y - m) / s
+    lo, hi = ndtr(z), ndtr(-z)
+    phi = np.exp(-0.5 * z * z) / np.sqrt(2.0 * np.pi)
+    tail = T > 0.0
+    Ts = np.where(tail, T, 1.0)
+    R = np.where(tail, np.exp(-(y - m) / Ts + 0.5 * (s / Ts) ** 2 + log_ndtr(z - s / Ts)), 0.0)
+    return (y - m) * lo + s * phi - T * (lo - R), (m - y) * hi + s * phi + T * (hi + R)
+
+
+def _jitter_bin_probs(Q, edges, model, half):
+    """``(len(Q), len(edges) - 1)``: the probability that the jitter at charge ``Q``, plus a phase uniform on
+    ``[-half, half]`` (0: none), lands in ``[edges[j], edges[j + 1])``. Each probability is taken from the lower CDF
+    when its bin starts below the jitter's mean and from the upper one above it, so a far tail keeps its precision."""
+    m, s, T = (a[:, None] for a in _jitter_params(Q, model))
+    x = np.asarray(edges, dtype=np.float64)[None, :]
+    if not np.any(s > 0.0):  # no jitter: the phase alone
+        lower = np.clip((x + half) / (2.0 * half), 0.0, 1.0) if half > 0.0 else (x > 0.0).astype(np.float64)
+        lower = np.broadcast_to(lower, (len(Q), x.shape[1]))
+        upper = 1.0 - lower
+    elif half > 0.0:
+        g_p, gc_p = _jitter_partials(x + half, m, s, T)
+        g_m, gc_m = _jitter_partials(x - half, m, s, T)
+        lower, upper = (g_p - g_m) / (2.0 * half), (gc_m - gc_p) / (2.0 * half)
+    else:
+        z = (x - m) / s
+        tail = T > 0.0
+        Ts = np.where(tail, T, 1.0)
+        R = np.where(tail, np.exp(-(x - m) / Ts + 0.5 * (s / Ts) ** 2 + log_ndtr(z - s / Ts)), 0.0)
+        lower, upper = ndtr(z) - R, ndtr(-z) + R
+    above = x[:, :-1] >= m + T
+    return np.where(above, upper[:, :-1] - upper[:, 1:], lower[:, 1:] - lower[:, :-1])
+
+
+def _charge_nodes(model, n_max):
+    """``(x, weight)``: Gauss-Legendre nodes and weights over the raw charge ``X`` from 0 to the reach of an SPE sum of
+    ``n_max`` PEs, on pieces no wider than ``_KERNEL_PIECE`` between the readout's cuts: the efficiency's pieces, the
+    charge steps, the jitter's charge floor and the charges where its width's formula switches."""
+    spe = model["spe"]
+    fm = float(spe["fit_mean"])
+    x_hi = _spe_sum_reach(n_max, *(float(spe[k]) for k in ("w", "mu", "sig", "tau")))
+    cuts = {0.0, x_hi}
+    cuts.update(lo for lo, _, _ in _efficiency_pieces(model)[1] if 0.0 < lo < x_hi)
     step = float(model.get("pe_precision", 0.0))
-    if step <= 0.0:
-        step = 0.1
-    n_levels = int(np.ceil((n_max + 6.0 * np.sqrt(n_max) + 6.0) / step)) + 1
-    # The times are drawn at a positive offset, a whole number of bins (so of TDC steps), and taken off after the
-    # readout: the TDC then acts on positive times, as in the digitiser. Drawn about 0, an early digit's negative
-    # time was truncated toward zero, later, and up a bin when within a step below an edge.
-    offset = (n_bins + centre) * bin_ns
-    # A digit on the TDC grid sits exactly on a bin edge whenever its step is a multiple of the bin's steps (every
-    # digit when the bin is one step), so float edges put it in either bin by rounding: with the bin a whole number of
-    # TDC steps the bin is taken from the digit's integer step instead, exactly as the digitiser's time falls in it.
-    per = round(bin_ns / dither) if dither > 0.0 else 0
-    on_grid = per > 0 and abs(bin_ns / dither - per) < 1e-9
+    if step > 0.0:
+        cuts.update(np.arange(1, int(x_hi / (step * fm)) + 1) * step * fm)
+    switch = {"hk_emg": [_HK_EMG_SIG[3]], "sk_gauss": [10.0 / 0.25**2]}.get(model.get("time_model", "none"), [])
+    for q in [float(model.get("jitter_floor_pe", 1e-6))] + switch:
+        if 0.0 < q * fm < x_hi:
+            cuts.add(q * fm)
+    cuts = np.array(sorted(c for c in cuts if c <= x_hi))
+    n_sub = np.maximum(1, np.ceil(np.diff(cuts) / _KERNEL_PIECE).astype(np.int64))
+    pieces = np.concatenate([np.linspace(a, b, k + 1)[:-1] for a, b, k in zip(cuts[:-1], cuts[1:], n_sub)] + [cuts[-1:]])
+    t, wt = np.polynomial.legendre.leggauss(_KERNEL_NODES)
+    half, mid = 0.5 * np.diff(pieces), 0.5 * (pieces[1:] + pieces[:-1])
+    return (mid[:, None] + half[:, None] * t).ravel(), (half[:, None] * wt).ravel()
 
-    def bin_of(t):
-        if on_grid:
-            return np.floor_divide(np.rint(t / dither).astype(np.int64), per) + centre
-        return np.floor(t / bin_ns).astype(np.int64) + centre
 
-    time_k = np.zeros((n_max, n_bins))
-    charge_time_k = np.zeros((n_max, n_bins))
-    charge_pmf = np.zeros((n_max, n_levels))
-    for m in range(1, n_max + 1):
-        done = 0
-        while done < n_draws:
-            k = min(chunk, n_draws - done)
-            pe, t = apply_readout_resolution(
-                np.full(k, float(m)), offset + 0.5 * bin_ns + dither * rng.uniform(-0.5, 0.5, k), model, rng
-            )  # the first PE at its bin's centre, its phase on the TDC grid uniform
-            t = t - offset
-            keep = discriminator_efficiency(pe, model)
-            q = np.asarray(apply_charge_precision(pe, model), dtype=np.float64)
-            j = bin_of(t)
-            inside = (j >= 0) & (j < n_bins)
-            time_k[m - 1] += np.bincount(j[inside], weights=keep[inside], minlength=n_bins)
-            charge_time_k[m - 1] += np.bincount(j[inside], weights=(keep * q)[inside], minlength=n_bins)
-            level = np.minimum(np.rint(q / step).astype(np.int64), n_levels - 1)
-            charge_pmf[m - 1] += np.bincount(level, weights=keep, minlength=n_levels)
-            done += k
-    return DigitKernels(
-        _remove_bin_spread(time_k / n_draws),
-        _remove_bin_spread(charge_time_k / n_draws),
-        charge_pmf / n_draws,
-        centre,
-        np.arange(n_levels) * step,
-        step,
-    )
+def _time_kernels(model, n_max, edges, c, half):
+    """``(time, charge_time)``, each ``(n_max, len(edges) - 1)``: for a window of m PEs, the probability that its digit
+    is kept and its time (``c`` plus the jitter plus a TDC phase uniform on ``[-half, half]``) lands in each bin
+    ``[edges[j], edges[j + 1])`` (the TDC's preimage), and the same weighted by the recorded charge.
+
+    ``sum over X`` of the SPE sum's density times the efficiency (times the recorded charge) times the bin's probability
+    at the jitter of that charge: Gauss-Legendre over ``X >= 0`` (:func:`_charge_nodes`); the negative charges (recorded
+    0, the jitter at its floor) in closed form."""
+    if model.get("charge_model") != "spe":
+        raise ValueError(f"digitizer model {model.get('model')!r} has no SPE charge response")
+    spe = model["spe"]
+    w, mu, sig, tau, fm = (float(spe[k]) for k in ("w", "mu", "sig", "tau", "fit_mean"))
+    floor = float(model.get("jitter_floor_pe", 1e-6))
+    x, wx = _charge_nodes(model, n_max)
+    pe = x / fm
+    probs = _jitter_bin_probs(np.maximum(pe, floor), edges - c, model, half)  # (nodes, bins)
+    eff = discriminator_efficiency(pe, model)
+    q = np.asarray(apply_charge_precision(pe, model), dtype=np.float64)
+    p_neg = _jitter_bin_probs(np.array([floor]), edges - c, model, half)[0] * discriminator_efficiency(np.zeros(1), model)[0]
+    time_k = np.zeros((n_max, len(edges) - 1))
+    charge_time_k = np.zeros_like(time_k)
+    for n in range(1, n_max + 1):
+        rho = np.zeros_like(x)
+        neg = 0.0
+        for k, b in _spe_sum_components(n, w):
+            comp = _SpeSum(k, n - k, mu, sig, tau)
+            rho += b * comp.density(x)
+            neg += b * comp.cdf(0.0)
+        a = wx * rho * eff
+        time_k[n - 1] = a @ probs + neg * p_neg
+        charge_time_k[n - 1] = (a * q) @ probs
+    return time_k, charge_time_k
+
+
+def _charge_level_pmf(model, n_max):
+    """``(pmf (n_max, levels), levels, step)``: the probability that a window of m PEs gives a digit recording each
+    charge level, exactly (:func:`digit_charge_moments`' partial moments of the SPE sum, the efficiency's polynomial on
+    each level's piece of the raw charge). ``step`` the model's ``pe_precision`` (levels are its steps, the recorded
+    charge truncated), or 0.1 PE when it has none (the charge rounded to it); the last level takes everything above."""
+    spe = model["spe"]
+    w, mu, sig, tau, fm = (float(spe[k]) for k in ("w", "mu", "sig", "tau", "fit_mean"))
+    step = float(model.get("pe_precision", 0.0))
+    level_step = step if step > 0.0 else 0.1
+    n_levels = int(np.ceil((n_max + 6.0 * np.sqrt(n_max) + 6.0) / level_step)) + 1
+    # level l from bounds[l - 1] to bounds[l] in X: the recorded charge's steps, or the rounding's half-steps
+    bounds = (np.arange(1, n_levels) - (0.0 if step > 0.0 else 0.5)) * level_step * fm
+    e_neg, eff = _efficiency_pieces(model)
+    cuts = sorted({0.0, *bounds, *(lo for lo, _, _ in eff if lo > 0.0)})
+    a = np.array(cuts)
+    b = np.append(a[1:], np.inf)
+    mid = np.where(np.isfinite(b), 0.5 * (a + np.where(np.isfinite(b), b, 0.0)), a + 1.0)
+    level = np.searchsorted(bounds, mid, side="right")
+    coef = np.zeros((1, len(a), max(len(p.coef) for _, _, p in eff)))
+    for lo, hi, p in eff:
+        idx = np.flatnonzero((mid >= lo) & (mid < hi))
+        coef[0, idx, : len(p.coef)] = p.coef
+    pmf = np.zeros((n_max, n_levels))
+    for n in range(1, n_max + 1):
+        for k, wt in _spe_sum_components(n, w):
+            comp = _SpeSum(k, n - k, mu, sig, tau)
+            pmf[n - 1] += wt * np.bincount(level, weights=comp.piece_integrals(a, b, coef)[0], minlength=n_levels)
+            pmf[n - 1, 0] += wt * e_neg * comp.cdf(0.0)
+    return pmf, np.arange(n_levels) * level_step, level_step
 
 
 def _remove_bin_spread(kernel: np.ndarray) -> np.ndarray:
     """Deconvolve rows of time kernels (m, bins) by the spread of one bin, to second order: K(j) - (K(j + 1) - 2 K(j) + K(j - 1)) / 24, since a uniform spread of one bin adds the variance bin_ns ** 2 / 12,
-    that is ``(bin_ns ** 2 / 24) f''`` to a density f, and a second difference over bin_ns ** 2 is ``f''``. Each row's sum is unchanged apart from the grid's two ends (empty tails); the few entries
-    this makes negative, a twenty-fourth of a neighbour in an empty tail, are set to zero."""
+    that is ``(bin_ns ** 2 / 24) f''`` to a density f, and a second difference over bin_ns ** 2 is ``f''``. An approximation (second order). The entries this makes negative are set to
+    zero, which adds to the row's sum: below 2e-7 of it for the HK digitiser at 0.5 ns bins (10 PEs, gain e^0.45), up to ~1e-3 at 1 ns bins, where the jitter of a bright window is
+    narrower than a bin."""
     p = np.pad(kernel, ((0, 0), (1, 1)))
     return np.maximum(kernel - (p[:, 2:] - 2.0 * kernel + p[:, :-2]) / 24.0, 0.0)
 
@@ -999,37 +1138,277 @@ def generate_dark_noise(
 # x deadtime ~0.3% for HK) or light arriving later than the window after the first photoelectron.
 
 
-def digit_charge_moments(
-    model: dict, n_max: int, n_draws: int = 50_000, rng: Optional[np.random.Generator] = None
-):
-    """Moments of one digit's recorded charge given ``n`` photoelectrons, ``n = 0..n_max``.
+_SPE_TAIL_NODES = 200  # Gauss-Laguerre nodes over the exponential-tail sum of an SPE sum
+_SPE_REACH = 40.0  # standard deviations (and tail scales) an SPE sum's charge pieces reach
 
-    The digit goes through this model's readout: the SPE charge sum (:func:`_sample_spe_charge`),
-    the discriminator (fires with :func:`discriminator_efficiency`, taken in expectation rather than
-    drawn) and the charge precision (:func:`apply_charge_precision`); a digit that does not fire
-    records 0. Returns ``(p_fire, mean, second_moment)``, each ``(n_max + 1,)``.
+
+def digit_charge_moments(model: dict, n_max: int):
+    """Moments of one digit's recorded charge given ``n`` photoelectrons, ``n = 0..n_max``, computed (no draws).
+
+    The digit goes through this model's readout: the SPE charge sum (:func:`_sample_spe_charge`'s
+    distribution), the discriminator in expectation (:func:`discriminator_efficiency`) and the charge
+    precision (:func:`apply_charge_precision`); a digit that does not fire records 0. Returns
+    ``(p_fire, mean, second_moment)``, each ``(n_max + 1,)``: ``E[eff]``, ``E[eff r]``, ``E[eff r^2]``,
+    ``r`` the recorded charge.
+
+    In the raw charge ``X`` (the sum before the division by ``fit_mean``; the recorded charge is
+    ``max(X, 0) / fit_mean`` stepped down to ``pe_precision``) the efficiency and the recorded charge
+    are polynomials piece by piece: the S-curve is a polynomial in ``X + 0.1`` below ``X = 1`` (1
+    above, clipped to [0, 1]), a sharp threshold a step, the charge step a constant on each step.
+    ``X`` given ``k`` Gaussian-core PEs of the ``n`` is ``Normal(k mu, sqrt(k) sig) + Gamma(n - k,
+    tau)``, ``k ~ Binomial(n, 1 - w)``; each piece's expectation is the partial moments of that sum:
+    closed form for the Normal alone and the Gamma alone, the Normal's closed form integrated over the
+    Gamma by Gauss-Laguerre quadrature when both are there (smooth: the Normal's width is at least
+    ``sig``). Above the S-curve, where the efficiency is 1, the charge step's staircase under a Normal
+    is summed in closed form (Poisson summation over the step, :func:`_floor_moments`); below it,
+    and for the Gamma alone, piece by piece. Pieces beyond ``_SPE_REACH`` spreads and tail scales of
+    the sum hold nothing.
     """
     if model.get("charge_model") != "spe":
         raise ValueError(f"digitizer model {model.get('model')!r} has no SPE charge response")
-    rng = np.random.default_rng(0) if rng is None else rng
-    p_fire = np.zeros(n_max + 1)
-    mean = np.zeros(n_max + 1)
-    second = np.zeros(n_max + 1)
+    spe = model["spe"]
+    w, mu, sig, tau, fm = (float(spe[k]) for k in ("w", "mu", "sig", "tau", "fit_mean"))
+    e_neg, eff = _efficiency_pieces(model)
+    step = float(model.get("pe_precision", 0.0))
+    # Above the last efficiency piece's start the efficiency is 1 and the recorded charge the step's staircase,
+    # closed form for a Normal (_SpeSum.expect); None: no step (X / fm, a polynomial piece), or no such piece.
+    lo_last, _, p_last = eff[-1]
+    high = (lo_last, step, fm) if step > 0.0 and list(p_last.coef) == [1.0] else None
+    out = np.zeros((3, n_max + 1))
     for n in range(1, n_max + 1):
-        q = _sample_spe_charge(np.full(n_draws, float(n)), model["spe"], rng)
-        eff = discriminator_efficiency(q, model)
-        qr = np.asarray(apply_charge_precision(q, model), dtype=np.float64)
-        p_fire[n], mean[n], second[n] = eff.mean(), (eff * qr).mean(), (eff * qr**2).mean()
-    return p_fire, mean, second
+        a, b, coef = _readout_pieces(eff, step, fm, _spe_sum_reach(n, w, mu, sig, tau))
+        for k, wt in _spe_sum_components(n, w):
+            comp = _SpeSum(k, n - k, mu, sig, tau)
+            # the negative charges record 0: they count for the efficiency only
+            out[0, n] += wt * e_neg * comp.cdf(0.0)
+            out[:, n] += wt * comp.expect(a, b, coef, high)
+    return out[0], out[1], out[2]
 
 
-def pulse_charge_response(
-    model: dict,
-    mu,
-    dark_mu: float = 0.0,
-    n_draws: int = 50_000,
-    rng: Optional[np.random.Generator] = None,
-):
+def _spe_sum_reach(n, w, mu, sig, tau):
+    """The raw charge beyond which an SPE sum of ``n`` PEs holds nothing: its mean plus ``_SPE_REACH`` times its
+    standard deviation and the tail's scale."""
+    mean_x = n * ((1.0 - w) * mu + w * tau)
+    sd_x = np.sqrt(n * ((1.0 - w) * (sig**2 + mu**2) + 2.0 * w * tau**2) - n * ((1.0 - w) * mu + w * tau) ** 2)
+    return mean_x + _SPE_REACH * (sd_x + tau)
+
+
+def _spe_sum_components(n, w):
+    """``[(k, weight)]``: the split of ``n`` PEs into ``k`` Gaussian-core ones, ``Binomial(n, 1 - w)``, the weights
+    within e^-45 of the largest."""
+    k = np.arange(n + 1)
+    log_b = gammaln(n + 1) - gammaln(k + 1) - gammaln(n - k + 1)
+    with np.errstate(divide="ignore"):
+        log_b = log_b + k * np.log1p(-w) + (n - k) * np.log(w)
+    return [(int(kk), float(np.exp(log_b[kk]))) for kk in np.flatnonzero(log_b > log_b.max() - 45.0)]
+
+
+def _efficiency_pieces(model):
+    """``(e_neg, [(lo, hi, Polynomial in X)])``: :func:`discriminator_efficiency` in the raw charge ``X``, at
+    ``X < 0`` (the charge clipped to 0) and on pieces covering ``[0, inf)``."""
+    P = Polynomial
+    curve = model.get("threshold_curve")
+    if curve is None:
+        thr = float(model.get("threshold_pe", 0.0))
+        if thr <= 0.0:
+            return 1.0, [(0.0, np.inf, P([1.0]))]
+        x_thr = thr * float(model["spe"]["fit_mean"])
+        return 0.0, [(0.0, x_thr, P([0.0])), (x_thr, np.inf, P([1.0]))]
+    poly = P(np.asarray(curve, dtype=np.float64))(P([0.1, 1.0]))  # the curve at x = X + 0.1
+    cuts = {0.0, 1.0}
+    for level in (0.0, 1.0):
+        for r in (poly - level).roots():
+            if abs(r.imag) < 1e-12 and 0.0 < r.real < 1.0:
+                cuts.add(float(r.real))
+    cuts = sorted(cuts)
+    pieces = []
+    for lo, hi in zip(cuts[:-1], cuts[1:]):
+        v = poly(0.5 * (lo + hi))
+        pieces.append((lo, hi, P([0.0]) if v < 0.0 else P([1.0]) if v > 1.0 else poly))
+    pieces.append((1.0, np.inf, P([1.0])))
+    return float(np.clip(poly(0.0), 0.0, 1.0)), pieces
+
+
+def _readout_pieces(eff, step, fm, x_max):
+    """``(a, b, coef)``: the raw charge's pieces from 0 to infinity, each ``[a, b)`` with the efficiency, the
+    efficiency times the recorded charge and times its square as polynomials in ``X``, ``coef`` ``(3, pieces,
+    degree + 1)`` lowest order first. The recorded charge is ``X / fm`` stepped down to ``step`` (constant on each
+    step; ``step`` 0: ``X / fm``); past ``x_max`` one piece at the step there."""
+    cuts = {0.0, x_max}
+    cuts.update(lo for lo, _, _ in eff if lo < x_max)
+    if step > 0.0:
+        cuts.update(np.arange(1, int(x_max / (step * fm)) + 1) * step * fm)
+    a = np.array(sorted(c for c in cuts if c <= x_max))  # the last cut is x_max
+    b = np.append(a[1:], np.inf)
+    mid = np.where(np.isfinite(b), 0.5 * (a + np.where(np.isfinite(b), b, 0.0)), a + 1.0)
+    # the recorded charge: a constant on each step, or X / fm
+    r_const = step * np.floor(mid / (step * fm)) if step > 0.0 else None
+    r_lin = np.array([0.0, 1.0 / fm])
+    deg = max(len(p.coef) for _, _, p in eff) + (0 if step > 0.0 else 2)
+    coef = np.zeros((3, len(a), deg))
+    for lo, hi, p in eff:
+        idx = np.flatnonzero((mid >= lo) & (mid < hi))
+        if step > 0.0:  # r a constant on each piece: the products are scalings
+            n = len(p.coef)
+            coef[0, idx, :n] = p.coef
+            coef[1, idx, :n] = r_const[idx, None] * p.coef
+            coef[2, idx, :n] = (r_const[idx, None] ** 2) * p.coef
+        else:
+            for f, poly in enumerate((p.coef, npp.polymul(p.coef, r_lin), npp.polymul(npp.polymul(p.coef, r_lin), r_lin))):
+                coef[f, idx, : len(poly)] = poly
+    return a, b, coef
+
+
+@functools.lru_cache(maxsize=None)
+def _tail_nodes(n_nodes, m):
+    """Gauss-Laguerre nodes and normalised weights for ``Gamma(m, 1)``; nodes that carry no weight left out."""
+    t, wt = roots_genlaguerre(n_nodes, m - 1)
+    keep = wt > 1e-24 * wt.sum()
+    return t[keep], wt[keep] / wt.sum()
+
+
+class _SpeSum:
+    """``X = Normal(k mu, sqrt(k) sig) + Gamma(m, tau)``: the raw charge of ``k`` Gaussian-core and ``m``
+    exponential-tail photoelectrons; its CDF and the expectation of piecewise polynomials."""
+
+    def __init__(self, k, m, mu, sig, tau):
+        self.k, self.m, self.tau = k, m, tau
+        self.loc, self.sd = k * mu, np.sqrt(k) * sig
+        if k and m:
+            t, wt = _tail_nodes(_SPE_TAIL_NODES, m)
+            self.shift, self.weight = tau * t, wt
+
+    @staticmethod
+    def _ndtr(z):
+        """The standard normal CDF, evaluated only within 40 of 0 (exactly 0 or 1 beyond)."""
+        out = (z > 0.0).astype(np.float64)
+        near = np.abs(z) < 40.0
+        out[near] = ndtr(z[near])
+        return out
+
+    def _normal(self, a, b, loc, p_max):
+        """``(..., pieces, p_max + 1)``: ``E[X^p 1(a <= X < b)]`` for ``X ~ Normal(loc, sd)``, ``loc`` ``(...)``."""
+        cdf = self._ndtr
+        loc = np.asarray(loc, dtype=np.float64)[..., None]
+        s = self.sd
+        za, zb = np.broadcast_arrays((a - loc) / s, (b - loc) / s)
+        # the upper tail as 1 - CDF from the other side, so a far piece keeps its precision
+        m0 = np.where(za > 0.0, cdf(-za) - cdf(-zb), cdf(zb) - cdf(za))
+        if p_max == 0:
+            return m0[..., None]
+        pdf_a = np.where(np.isfinite(za), np.exp(-0.5 * np.where(np.isfinite(za), za, 0.0) ** 2), 0.0)
+        pdf_b = np.where(np.isfinite(zb), np.exp(-0.5 * np.where(np.isfinite(zb), zb, 0.0) ** 2), 0.0)
+        pdf_a, pdf_b = pdf_a / np.sqrt(2.0 * np.pi), pdf_b / np.sqrt(2.0 * np.pi)
+        a_f, b_f = np.where(np.isfinite(a), a, 0.0), np.where(np.isfinite(b), b, 0.0)
+        out = [m0]
+        for p in range(1, p_max + 1):
+            # M_p = loc M_{p-1} + sd^2 (p - 1) M_{p-2} - sd (b^{p-1} phi(zb) - a^{p-1} phi(za))
+            prev2 = out[p - 2] if p >= 2 else 0.0
+            out.append(loc * out[p - 1] + s * s * (p - 1) * prev2 - s * (b_f ** (p - 1) * pdf_b - a_f ** (p - 1) * pdf_a))
+        return np.stack(out, axis=-1)
+
+    def _gamma(self, a, b, p_max):
+        """``(pieces, p_max + 1)``: ``E[X^p 1(a <= X < b)]`` for ``X ~ Gamma(m, tau)``."""
+        lo, hi = np.maximum(a, 0.0) / self.tau, np.maximum(b, 0.0) / self.tau
+        out = []
+        for p in range(p_max + 1):
+            s = self.m + p
+            share = np.where(lo > s, gammaincc(s, lo) - gammaincc(s, hi), gammainc(s, hi) - gammainc(s, lo))
+            out.append(self.tau**p * np.exp(gammaln(s) - gammaln(self.m)) * share)
+        return np.stack(out, axis=-1)
+
+    def moments(self, a, b, p_max):
+        """``(pieces, p_max + 1)``: ``E[X^p 1(a <= X < b)]``."""
+        a, b = np.asarray(a, dtype=np.float64), np.asarray(b, dtype=np.float64)
+        if not self.m:
+            return self._normal(a, b, self.loc, p_max)
+        if not self.k:
+            return self._gamma(a, b, p_max)
+        return np.einsum("i,ijp->jp", self.weight, self._normal(a, b, self.loc + self.shift, p_max))
+
+    def cdf(self, x):
+        return float(self.moments(np.array([-np.inf]), np.array([x]), 0)[0, 0])
+
+    def density(self, x):
+        """``(len(x),)``: the density at the sorted points ``x``; a Normal's taken within ``_DENSITY_REACH`` of it."""
+        out = np.zeros(len(x))
+        if not self.m:
+            i, j = np.searchsorted(x, [self.loc - _DENSITY_REACH * self.sd, self.loc + _DENSITY_REACH * self.sd])
+            z = (x[i:j] - self.loc) / self.sd
+            out[i:j] = np.exp(-0.5 * z * z) / (np.sqrt(2.0 * np.pi) * self.sd)
+        elif not self.k:
+            i = np.searchsorted(x, 0.0, side="right")
+            xs = x[i:]
+            out[i:] = np.exp((self.m - 1) * np.log(xs) - xs / self.tau - gammaln(self.m) - self.m * np.log(self.tau))
+        else:
+            locs = self.loc + self.shift
+            i, j = np.searchsorted(x, [locs.min() - _DENSITY_REACH * self.sd, locs.max() + _DENSITY_REACH * self.sd])
+            z = (x[None, i:j] - locs[:, None]) / self.sd
+            out[i:j] = self.weight @ np.exp(-0.5 * z * z) / (np.sqrt(2.0 * np.pi) * self.sd)
+        return out
+
+    def piece_integrals(self, a, b, coef, live=None):
+        """``(F, pieces)``: ``E[f(X) 1(a <= X < b)]`` for the piecewise polynomials ``coef`` ``(F, pieces, degree + 1)``
+        on each piece ``[a, b)``; pieces outside the sum's reach (or not ``live``) 0, the constant ones need only the
+        probabilities."""
+        lo = self.loc - _SPE_REACH * self.sd
+        hi = self.loc + self.m * self.tau + _SPE_REACH * (self.sd + self.tau * (1.0 + np.sqrt(self.m)))
+        live = (b > lo) & (a < hi) & (True if live is None else live)
+        out = np.zeros(coef.shape[:2])
+        p_max = coef.shape[2] - 1
+        const = live & ~coef[:, :, 1:].any(axis=(0, 2))
+        for sel, p in ((const, 0), (live & ~const, p_max)):
+            idx = np.flatnonzero(sel)
+            if idx.size:
+                out[:, idx] = np.einsum("fjp,jp->fj", coef[:, idx, : p + 1], self.moments(a[idx], b[idx], p))
+        return out
+
+    def expect(self, a, b, coef, high=None):
+        """``(3,)``: ``E[f(X) 1(X >= 0)]`` for the three piecewise polynomials ``coef`` ``(3, pieces, degree + 1)`` on
+        the pieces ``[a, b)``. Pieces outside the sum's reach are left out; the constant pieces need only the
+        probabilities. ``high`` ``(x_one, step, fm)``: from ``x_one`` (a piece's start) the three are 1, ``r`` and
+        ``r^2`` with ``r = step floor(X / (step fm))``; with a Normal in the sum that part is closed form
+        (:meth:`_high`) and the pieces from ``x_one`` are left out."""
+        if high is not None and self.k:
+            return self._high(*high) + self.piece_integrals(a, b, coef, live=a < high[0]).sum(-1)
+        return self.piece_integrals(a, b, coef).sum(-1)
+
+    def _high(self, x_one, step, fm):
+        """``(3,)``: ``E[g 1(X >= x_one)]`` for ``g = 1, r, r^2``, ``r = step floor(X / D)``, ``D = step fm``, the sum
+        with a Normal in it: over the whole line in closed form (:func:`_floor_moments`, each Normal of the
+        mixture), less the steps below ``x_one`` (the Normals' reach there only)."""
+        loc = np.atleast_1d(self.loc + (self.shift if self.m else 0.0))
+        wt = self.weight if self.m else np.ones(1)
+        d = step * fm
+        f1, f2 = _floor_moments(loc / d, self.sd / d)
+        j_lo = int(np.floor((loc.min() - _SPE_REACH * self.sd) / d))
+        j_hi = int(np.floor(x_one / d))
+        out = np.array([1.0 - self.cdf(x_one), step * (wt @ f1), step * step * (wt @ f2)])
+        if j_lo <= j_hi:
+            j = np.arange(j_lo, j_hi + 1, dtype=np.float64)
+            prob = self.moments(j * d, np.minimum((j + 1) * d, x_one), 0)[:, 0]  # X on step j, below x_one
+            out[1] -= step * (j @ prob)
+            out[2] -= step * step * ((j * j) @ prob)
+        return out
+
+
+def _floor_moments(m, s):
+    """``(E[floor U], E[floor(U)^2])`` for ``U ~ Normal(m, s)``, ``m`` ``(nodes,)``: by Poisson summation over the
+    unit step, with ``{u} = 1/2 - sum_k sin(2 pi k u) / (pi k)`` and ``{u}^2 = 1/3 + sum_k (cos(2 pi k u) /
+    (pi k)^2 - sin(2 pi k u) / (pi k))``, whose expectations under a Normal are closed form; the terms fall as
+    ``exp(-2 pi^2 k^2 s^2)`` and stop below 1e-30."""
+    k_max = max(1, int(np.ceil(np.sqrt(70.0 / (2.0 * np.pi**2)) / s)))
+    k = np.arange(1, k_max + 1, dtype=np.float64)[:, None]
+    c = np.exp(-2.0 * np.pi**2 * k**2 * s**2)
+    th = 2.0 * np.pi * k * m[None]
+    sin, cos = np.sin(th), np.cos(th)
+    frac = 0.5 - (c * sin / (np.pi * k)).sum(0)  # E[{U}]
+    frac2 = 1.0 / 3.0 + (c * (cos / (np.pi * k) ** 2 - sin / (np.pi * k))).sum(0)  # E[{U}^2]
+    u_frac = 0.5 * m - (c * (m[None] * sin + 2.0 * np.pi * k * s * s * cos) / (np.pi * k)).sum(0)  # E[U {U}]
+    return m - frac, m * m + s * s - 2.0 * u_frac + frac2
+
+
+def pulse_charge_response(model: dict, mu, dark_mu: float = 0.0):
     """Mean and variance of a sensor's recorded charge in one pulse, and its prompt-digit
     probability, at ``mu`` expected photoelectrons per pulse plus ``dark_mu`` dark pulses.
 
@@ -1037,12 +1416,10 @@ def pulse_charge_response(
     Dark: Poisson(``dark_mu``) single-photoelectron digits, independent of it. Returns
     ``(mean, var, p_hit)`` on ``mu``'s shape; smooth in ``mu`` though every stage is a hard cut.
     """
-    from scipy.stats import poisson
-
     mu = np.asarray(mu, dtype=np.float64)
     top = float(mu.max(initial=0.0))
     n_max = int(np.ceil(top + 10.0 * np.sqrt(top) + 10.0))
-    p1, m1, m2 = digit_charge_moments(model, n_max, n_draws, rng)
+    p1, m1, m2 = digit_charge_moments(model, n_max)
     w = poisson.pmf(np.arange(n_max + 1), mu.reshape(-1, 1))
     mean, second, p_hit = w @ m1, w @ m2, w @ p1
     var = second - mean**2 + dark_mu * m2[1]
@@ -1067,8 +1444,6 @@ def sample_pulse_charge_sums(
     leaving out their cross term: the per-pulse variance it implies is low by
     ``2 x prompt mean x dark mean``, ~1% at 10 p.e. per pulse for HK and negligible below 1.
     """
-    from scipy.stats import poisson
-
     mu = np.asarray(mu, dtype=np.float64)
     ns = mu.shape[0]
     total = np.zeros(ns)

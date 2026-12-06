@@ -165,7 +165,7 @@ def test_time_response_is_a_convolution_with_the_zero_offset_at_the_centre():
 
 def test_single_pe_time_response_is_the_digitisers_delay_and_discriminator_loss():
     model = resolve_model_config("hk_wcsim")
-    kernel, centre = single_pe_time_response(model, bin_ns=0.5, n_draws=400_000, chunk=200_000)
+    kernel, centre = single_pe_time_response(model, bin_ns=0.5)
     assert 0.85 < kernel.sum() < 0.95  # the S-curve keeps ~90% of single PEs in HK
     offsets = (np.arange(len(kernel)) - centre) * 0.5
     p = kernel / kernel.sum()
