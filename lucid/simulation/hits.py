@@ -866,7 +866,7 @@ def _others_in_window(r, lam, n_pe):
     The opening bin holds ``Z`` PEs given ``Z >= 1``, the later bins ``Y ~ Poisson(lam)``, so the others are ``Z - 1 + Y``:
     ``P(n) = [Pois(n + 1; r + lam) - e^-r Pois(n + 1; lam)] / (1 - e^-r)``, in logs as ``e^-(r + lam) (r + lam)^(n+1) (1 - (1 + r / lam)^-(n+1)) / ((n + 1)! (1 - e^-r))``.
     The last row, ``P(at least N)`` with ``N = n_pe - 1``, as a sum of positive terms (no difference of nearly equal numbers at a dark bin's rate):
-    ``sum_{k < N} q_k P(Y >= N - k) + P(Z >= N + 1) / (1 - e^-r)``, ``q_k = P(Z = k + 1) / (1 - e^-r)``."""
+    ``sum_{k < N} q_k P(Y >= N - k) + P(Z >= N + 1) / (1 - e^-r)``, ``q_k = P(Z = k + 1) / (1 - e^-r)``; ``P(Y >= j)`` from one incomplete gamma at ``j = N`` and the Poisson probabilities below it."""
     from jax.scipy.special import gammainc, gammaln
 
     lam = jnp.maximum(lam, 1e-30)[:, None, :]
@@ -890,7 +890,13 @@ def _others_in_window(r, lam, n_pe):
     rows = jnp.exp(-tot + k1 * jnp.log(tot) + log_frac - gammaln(k1 + 1.0) - log_norm)
     q = jnp.exp(k1 * jnp.log(r) - r - gammaln(k1 + 1.0) - log_norm)  # P(Z - 1 = k | Z >= 1), k = k1 - 1
     N = n_pe - 1
-    tail = (q * gammainc(N - (k1 - 1.0), lam)).sum(1, keepdims=True) + gammainc(float(N + 1), r) / -jnp.expm1(-r)
+    # P(Y >= N - k1 + 1) for row k1: one incomplete gamma at the top, P(Y >= N), and below it the Poisson
+    # probabilities added one at a time, P(Y >= j) = P(Y >= j + 1) + Pois(j; lam) (positive terms throughout)
+    jb = N - k1                                                         # N - 1 ... 0
+    pb = jnp.exp(jb * jnp.log(lam) - lam - gammaln(jb + 1.0))           # Pois(N - k1; lam)
+    cs = jnp.cumsum(pb, axis=1)
+    above = gammainc(float(N), lam) + jnp.concatenate([jnp.zeros_like(cs[:, :1]), cs[:, :-1]], axis=1)
+    tail = (q * above).sum(1, keepdims=True) + gammainc(float(N + 1), r) / -jnp.expm1(-r)
     return jnp.concatenate([rows, tail], axis=1)
 
 
